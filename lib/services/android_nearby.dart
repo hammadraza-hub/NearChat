@@ -1,0 +1,126 @@
+import 'dart:async';
+import 'dart:typed_data';
+import 'package:flutter/services.dart';
+import '../domain/chat.dart';
+import 'frames.dart';
+
+/// Android owns foreground scan callbacks and the optional paired socket.
+/// The BLE GATT connection still uses the same channel as iOS.
+class AndroidNearby {
+  static const channel = MethodChannel('nearchat/nearby');
+  final _decoder = FrameDecoder();
+  final _seen = <String>{};
+  Timer? _limit;
+  String? _link;
+  bool _scanning = false;
+  bool _closed = false;
+
+  static Future<void> settings() => channel.invokeMethod<void>('settings');
+
+  Future<void> prepare(String mode) async {
+    await channel.invokeMethod<void>('prepare', mode);
+  }
+
+  Future<void> scan(
+    String service,
+    Future<void> Function(String) register,
+    void Function(String) fail,
+  ) async {
+    _scanning = true;
+    channel.setMethodCallHandler((call) async {
+      if (!_scanning || _closed) return;
+      if (call.method == 'failure') {
+        fail(call.arguments as String);
+      } else if (call.method == 'found') {
+        final address = call.arguments as String;
+        if (!_seen.add(address)) return;
+        try {
+          await register(address);
+        } catch (_) {
+          if (_scanning && !_closed) {
+            fail(
+              'A phone was found but Bluetooth could not open it. Try again.',
+            );
+          }
+        }
+      }
+    });
+    await channel.invokeMethod<void>('scan', service);
+    if (!_scanning || _closed) return;
+    _limit = Timer(const Duration(seconds: 25), () {
+      if (!_scanning || _closed) return;
+      if (_seen.isEmpty) {
+        fail(
+          'No NearChat signal in 25 seconds. Keep both screens on, swap phones or use Paired phones.',
+        );
+      } else {
+        unawaited(stopScan());
+      }
+    });
+  }
+
+  Future<void> stopScan() async {
+    if (!_scanning) return;
+    _scanning = false;
+    _limit?.cancel();
+    await channel.invokeMethod<void>('stop');
+  }
+
+  Future<void> paired(
+    bool host,
+    void Function(String, Packet) packet,
+    void Function(Peer) found,
+    void Function(String) lost,
+    void Function(String) fail,
+  ) async {
+    channel.setMethodCallHandler((call) async {
+      if (_closed) return;
+      switch (call.method) {
+        case 'failure':
+          fail(call.arguments as String);
+        case 'closed':
+          lost('');
+        case 'data':
+          final key = _link;
+          if (key == null) return;
+          for (final frame in _decoder.add(call.arguments as Uint8List)) {
+            packet(key, frame);
+          }
+      }
+    });
+    if (host) {
+      _link = 'paired-guest';
+      await channel.invokeMethod<void>('listen');
+    } else {
+      final peers = await channel.invokeMapMethod<String, String>('list');
+      for (final entry in peers!.entries) {
+        found(Peer(entry.key, entry.value));
+      }
+    }
+  }
+
+  Future<void> connect(String link) async {
+    _link = link;
+    await channel.invokeMethod<void>('connect', link);
+  }
+
+  Future<void> send(String link, Packet data) async {
+    if (_closed || link != _link) throw StateError('Disconnected');
+    final bytes = BytesBuilder(copy: false);
+    for (final part in frames(data, payload: 512)) {
+      bytes.add(part);
+    }
+    await channel
+        .invokeMethod<void>('write', bytes.takeBytes())
+        .timeout(const Duration(seconds: 5));
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _scanning = false;
+    _limit?.cancel();
+    channel.setMethodCallHandler(null);
+    await channel.invokeMethod<void>('stop');
+  }
+}

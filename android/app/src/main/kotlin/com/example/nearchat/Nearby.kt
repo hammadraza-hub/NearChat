@@ -1,0 +1,269 @@
+package com.example.nearchat
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothServerSocket
+import android.bluetooth.BluetoothSocket
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelUuid
+import android.provider.Settings
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.util.UUID
+import java.util.concurrent.Executors
+
+// Permission checks run before each session. Android may also revoke access mid-session.
+@SuppressLint("MissingPermission")
+class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
+    private val channel = MethodChannel(messenger, "nearchat/nearby")
+    private val main = Handler(Looper.getMainLooper())
+    private val manager = activity.getSystemService(BluetoothManager::class.java)
+    private val adapter get() = checkNotNull(manager.adapter)
+    private var request: Pair<String, MethodChannel.Result>? = null
+    private var scanner: BluetoothLeScanner? = null
+    private var callback: ScanCallback? = null
+    private val classicId = UUID.fromString("e361cc65-71f5-4210-beb9-8b56dea6eb20")
+    private val reads = Executors.newSingleThreadExecutor()
+    private val writes = Executors.newSingleThreadExecutor()
+    private var server: BluetoothServerSocket? = null
+    private var socket: BluetoothSocket? = null
+    private var generation = 0
+    private var disposed = false
+
+    init { channel.setMethodCallHandler(::handle) }
+
+    private fun handle(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            when (call.method) {
+                "prepare" -> prepare(call.arguments as String, result)
+                "scan" -> {
+                    scan(ParcelUuid.fromString(call.arguments as String))
+                    result.success(null)
+                }
+                "stop" -> { stop(); result.success(null) }
+                "settings" -> {
+                    activity.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                    result.success(null)
+                }
+                "list" -> result.success(adapter.bondedDevices.filter {
+                    it.type != BluetoothDevice.DEVICE_TYPE_LE
+                }.associate { it.address to (it.name ?: "Paired device") })
+                "listen" -> listen(result)
+                "connect" -> connect(call.arguments as String, result)
+                "write" -> write(call.arguments as ByteArray, result)
+                else -> result.notImplemented()
+            }
+        } catch (_: SecurityException) {
+            result.error("permission", "Allow Nearby devices in NearChat app permissions.", null)
+        } catch (_: Exception) {
+            result.error("bluetooth", "Bluetooth could not start. Check Bluetooth and try again.", null)
+        }
+    }
+
+    private fun permissions(mode: String): Array<String> {
+        return if (Build.VERSION.SDK_INT >= 31) {
+            when (mode) {
+                "host" -> arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
+                "scan" -> arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+                else -> arrayOf(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        } else if (mode == "paired") {
+            emptyArray()
+        } else {
+            arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    private fun prepare(mode: String, result: MethodChannel.Result, ask: Boolean = true) {
+        val required = permissions(mode)
+        if (required.any { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
+            if (ask && request == null) {
+                request = mode to result
+                activity.requestPermissions(required, 7318)
+            } else {
+                val permission = if (Build.VERSION.SDK_INT >= 31) "Nearby devices" else "Location"
+                result.error("permission", "Allow $permission in NearChat app permissions, then try again.", null)
+            }
+            return
+        }
+        if (manager.adapter?.isEnabled != true) {
+            result.error("off", "Turn on Bluetooth, then try again.", null)
+            return
+        }
+        if (mode == "scan" && Build.VERSION.SDK_INT < 31) {
+            val lm = activity.getSystemService(LocationManager::class.java)
+            val enabled = if (Build.VERSION.SDK_INT >= 28) lm.isLocationEnabled else
+                lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                    lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            if (!enabled) {
+                result.error("location", "Turn on Location on this phone to scan, or use Paired phones.", null)
+                return
+            }
+        }
+        result.success(null)
+    }
+
+    fun permissionResult(code: Int) {
+        if (code != 7318) return
+        val (mode, result) = request ?: return
+        request = null
+        try { prepare(mode, result, false) }
+        catch (_: Exception) { result.error("permission", "Check Bluetooth permissions and try again.", null) }
+    }
+
+    // Match in software. Some controllers drop 128-bit UUID filters before the app sees them.
+    private fun scan(service: ParcelUuid) {
+        val ble = checkNotNull(adapter.bluetoothLeScanner)
+        val seen = mutableSetOf<String>()
+        val listener = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (callback !== this) return
+                val record = result.scanRecord ?: return
+                if (record.serviceUuids?.contains(service) != true && record.getServiceData(service) == null) return
+                val address = result.device.address
+                if (seen.add(address)) channel.invokeMethod("found", address)
+            }
+
+            override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                results.forEach { onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, it) }
+            }
+
+            override fun onScanFailed(code: Int) {
+                if (callback !== this) return
+                val hint = if (code == 6) "Wait 30 seconds before scanning again." else
+                    "Toggle Bluetooth or use Paired phones."
+                channel.invokeMethod("failure", "Bluetooth scan failed ($code). $hint")
+            }
+        }
+        callback = listener
+        scanner = ble
+        val options = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setReportDelay(0).build()
+        ble.startScan(null, options, listener)
+    }
+
+    // A separate private chat using a secure RFCOMM socket between bonded phones.
+    // Keep the accept/connect and blocking reads off the Flutter thread.
+    private fun listen(result: MethodChannel.Result) {
+        val session = generation
+        reads.execute {
+            val listener = runCatching {
+                adapter.listenUsingRfcommWithServiceRecord("NearChat", classicId)
+            }.getOrNull()
+            main.post {
+                if (session != generation || listener == null) {
+                    runCatching { listener?.close() }
+                    if (!disposed) result.error("listen", "Could not listen for paired phones.", null)
+                } else {
+                    server = listener
+                    result.success(null)
+                    reads.execute {
+                        val peer = runCatching { listener.accept() }.getOrNull()
+                        runCatching { listener.close() }
+                        main.post {
+                            if (session != generation) {
+                                runCatching { peer?.close() }
+                            } else if (peer == null || runCatching {
+                                peer.remoteDevice.bondState == BluetoothDevice.BOND_BONDED
+                            }.getOrDefault(false).not()) {
+                                runCatching { peer?.close() }
+                                channel.invokeMethod("failure", "Pair both phones in Bluetooth settings and retry.")
+                            } else {
+                                socket = peer
+                                read(peer, session)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun connect(address: String, result: MethodChannel.Result) {
+        val device = adapter.bondedDevices.first { it.address == address }
+        val peer = device.createRfcommSocketToServiceRecord(classicId)
+        val session = generation
+        socket = peer
+        reads.execute {
+            val connected = runCatching { peer.connect() }.isSuccess
+            main.post {
+                if (!connected || session != generation) {
+                    runCatching { peer.close() }
+                    if (!disposed) result.error("connect", "Start a paired chat on the other phone first.", null)
+                } else {
+                    result.success(null)
+                    read(peer, session)
+                }
+            }
+        }
+    }
+
+    private fun read(peer: BluetoothSocket, session: Int) {
+        reads.execute {
+            val buffer = ByteArray(4096)
+            try {
+                val input = peer.inputStream
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    val bytes = buffer.copyOf(count)
+                    main.post {
+                        if (session == generation) channel.invokeMethod("data", bytes)
+                    }
+                }
+            } catch (_: Exception) {
+                // Closing the socket also wakes a pending read.
+            } finally {
+                main.post {
+                    if (session == generation) channel.invokeMethod("closed", null)
+                }
+            }
+        }
+    }
+
+    private fun write(data: ByteArray, result: MethodChannel.Result) {
+        val peer = checkNotNull(socket)
+        writes.execute {
+            val ok = runCatching { peer.outputStream.write(data) }.isSuccess
+            main.post {
+                if (!disposed) {
+                    if (ok) result.success(null)
+                    else result.error("write", "Paired phone disconnected.", null)
+                }
+            }
+        }
+    }
+
+    private fun stop() {
+        generation++
+        val previous = callback
+        callback = null
+        if (previous != null) runCatching { scanner?.stopScan(previous) }
+        scanner = null
+        runCatching { server?.close() }
+        runCatching { socket?.close() }
+        server = null
+        socket = null
+    }
+
+    fun dispose() {
+        disposed = true
+        channel.setMethodCallHandler(null)
+        stop()
+        reads.shutdownNow()
+        writes.shutdownNow()
+    }
+}

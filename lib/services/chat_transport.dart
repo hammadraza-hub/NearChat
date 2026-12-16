@@ -3,6 +3,7 @@ import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
 import 'package:flutter/foundation.dart';
 import '../domain/chat.dart';
 import 'frames.dart';
+import 'android_nearby.dart';
 
 class DemoTransport {
   static const peers = [
@@ -27,6 +28,11 @@ abstract interface class Radio {
 }
 
 class BluetoothRadio implements Radio {
+  static bool get isAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  bool paired = false;
+  AndroidNearby? _android;
+  void Function(String)? onFailure;
   static final service = UUID.fromString(
     'a4c29c83-7081-459d-8ff9-d21a1ebc5c25',
   );
@@ -61,8 +67,18 @@ class BluetoothRadio implements Radio {
     }
     if (defaultTargetPlatform == TargetPlatform.android &&
         manager.state == BluetoothLowEnergyState.unauthorized) {
-      await manager.authorize();
-      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (await manager.authorize() &&
+          manager.state == BluetoothLowEnergyState.unauthorized) {
+        try {
+          await manager.stateChanged
+              .firstWhere(
+                (e) => e.state != BluetoothLowEnergyState.unauthorized,
+              )
+              .timeout(const Duration(seconds: 4));
+        } on TimeoutException {
+          // Use the manager's actual state below.
+        }
+      }
     }
     switch (manager.state) {
       case BluetoothLowEnergyState.poweredOn:
@@ -98,6 +114,25 @@ class BluetoothRadio implements Radio {
       lost(key);
     }
 
+    final epoch = _epoch;
+    void fail(String reason) {
+      if (epoch == _epoch) onFailure?.call(reason);
+    }
+
+    if (isAndroid) {
+      final android = _android = AndroidNearby();
+      await android.prepare(
+        paired
+            ? 'paired'
+            : host
+            ? 'host'
+            : 'scan',
+      );
+      if (paired) {
+        await android.paired(host, onPacket, found, lost, fail);
+        return;
+      }
+    }
     if (host) {
       final m = _host = PeripheralManager();
       await _prepare(m);
@@ -158,22 +193,33 @@ class BluetoothRadio implements Radio {
           }
         }),
       );
-      await m.startAdvertising(Advertisement(serviceUUIDs: [service]));
+      await m
+          .startAdvertising(Advertisement(serviceUUIDs: [service]))
+          .timeout(
+            const Duration(seconds: 10),
+            onTimeout: () => throw StateError(
+              'Bluetooth advertising did not start. Try hosting on the other phone.',
+            ),
+          );
     } else {
       final m = _client = CentralManager();
       await _prepare(m);
-      _subs.add(
-        m.discovered.listen((e) {
-          final key = e.peripheral.uuid.toString();
-          _devices[key] = e.peripheral;
-          found(
-            Peer(
-              key,
-              'NearChat • ${key.substring(key.length - 4).toUpperCase()}',
-            ),
-          );
-        }),
-      );
+      void register(Peripheral peripheral) {
+        if (_epoch != epoch || _link != null) return;
+        final key = peripheral.uuid.toString();
+        if (_devices.containsKey(key)) return;
+        _devices[key] = peripheral;
+        found(
+          Peer(
+            key,
+            'NearChat • ${key.substring(key.length - 4).toUpperCase()}',
+          ),
+        );
+      }
+
+      if (!isAndroid) {
+        _subs.add(m.discovered.listen((e) => register(e.peripheral)));
+      }
       _subs.add(
         m.connectionStateChanged.listen((e) {
           final key = e.peripheral.uuid.toString();
@@ -190,7 +236,15 @@ class BluetoothRadio implements Radio {
           }
         }),
       );
-      await m.startDiscovery(serviceUUIDs: [service]);
+      if (isAndroid) {
+        await _android!.scan(service.toString(), (address) async {
+          register(
+            await m.getPeripheral(address).timeout(const Duration(seconds: 5)),
+          );
+        }, fail);
+      } else {
+        await m.startDiscovery(serviceUUIDs: [service]);
+      }
     }
     final manager = _host ?? _client!;
     _subs.add(
@@ -204,10 +258,15 @@ class BluetoothRadio implements Radio {
 
   @override
   Future<void> join(String link) async {
+    if (paired) return _android!.connect(link);
     final m = _client!;
     final device = _devices[link]!;
     _link = link;
-    await m.stopDiscovery();
+    if (isAndroid) {
+      await _android!.stopScan();
+    } else {
+      await m.stopDiscovery();
+    }
     await m.connect(device);
     if (defaultTargetPlatform == TargetPlatform.android) {
       try {
@@ -231,13 +290,14 @@ class BluetoothRadio implements Radio {
     final epoch = _epoch;
     final task = _out.then((_) async {
       if (epoch != _epoch) throw StateError('Disconnected');
+      if (paired) return _android!.send(link, data);
       if (!_payloads.containsKey(link)) {
         try {
           final maximum = _host != null
               ? await _host!.getMaximumNotifyLength(_guests[link]!)
               : await _client!.getMaximumWriteLength(
                   _devices[link]!,
-                  type: GATTCharacteristicWriteType.withoutResponse,
+                  type: GATTCharacteristicWriteType.withResponse,
                 );
           _payloads[link] = maximum.clamp(20, 244);
         } catch (_) {
@@ -266,6 +326,12 @@ class BluetoothRadio implements Radio {
   @override
   Future<void> stop() async {
     _epoch++;
+    try {
+      await _android?.close();
+    } catch (_) {
+      // Continue releasing GATT resources if Bluetooth was turned off.
+    }
+    _android = null;
     for (final sub in _subs) {
       await sub.cancel();
     }
@@ -284,11 +350,13 @@ class BluetoothRadio implements Radio {
     }
     if (client != null) {
       try {
-        await client.stopDiscovery();
+        if (!isAndroid) await client.stopDiscovery();
       } catch (_) {}
       if (_link != null) {
         try {
-          await client.disconnect(_devices[_link]!);
+          await client
+              .disconnect(_devices[_link]!)
+              .timeout(const Duration(seconds: 4));
         } catch (_) {}
       }
     }

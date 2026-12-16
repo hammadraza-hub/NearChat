@@ -1,4 +1,4 @@
-# NearChat 0.6
+# NearChat 0.6.1
 
 Flutter text, photo and audio chat for nearby phones. A brief, skippable splash appears during local startup. The seven main screens share the same Material theme on Android, iOS and the browser preview.
 
@@ -15,6 +15,12 @@ flutter run -d DEVICE_ID
 ```
 
 Android requires the Android SDK and Java. iOS requires a Mac, Xcode, signing and a supported deployment target. The current debug APK targets Android ARM64. The current Android and Apple client IDs are com.example.nearchat. If you change either ID for publication, register the new ID in Firebase and regenerate the mobile client options.
+
+## If Android discovery finds no chats
+
+Keep both screens awake and allow Nearby devices. On Android 11 and earlier, also enable Location for scanning. Start on only one phone. Wait for **Broadcasting chat**, then try **Find a chat** on the other phone. If the scan times out after 25 seconds, try swapping roles.
+
+For a private chat between two Android phones, pair them in the phones’ Bluetooth settings first. Install 0.6.1 on both phones. On the first, open **Nearby → Paired phones → Start paired chat**. On the second, choose **Nearby → Paired phones → Choose paired phone** and tap **Join** beside the first phone. Accept on the first phone, then open the conversation. Both phones must use the same mode.
 
 ## Try it on two phones
 

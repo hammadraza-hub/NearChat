@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import '../domain/media.dart';
 import '../services/media_vault.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter/services.dart' show PlatformException;
+import '../services/android_nearby.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../domain/chat.dart';
 import '../services/chat_transport.dart';
@@ -45,6 +47,18 @@ class AppState extends ChangeNotifier {
   final nearby = <String, Peer>{},
       requests = <String, Peer>{},
       connected = <String, Peer>{};
+  bool paired = false;
+  bool get supportsPaired =>
+      BluetoothRadio.isAndroid && radio is BluetoothRadio;
+
+  Future<void> openBluetoothSettings() async {
+    try {
+      await AndroidNearby.settings();
+    } catch (_) {
+      _issue('Open Bluetooth settings on your phone to pair the devices.');
+    }
+  }
+
   bool host = false, busy = false, active = false;
   String? error, joining;
   Conversation? current;
@@ -219,6 +233,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> start({
     required bool hosting,
+    bool usePaired = false,
     String? group,
     String? room,
   }) async {
@@ -226,6 +241,20 @@ class AppState extends ChangeNotifier {
       return;
     }
     host = hosting;
+    paired = usePaired && supportsPaired && group == null;
+    String? startupFailure;
+    final transport = radio;
+    if (transport is BluetoothRadio) {
+      transport.paired = paired;
+      transport.onFailure = (reason) {
+        if (_disposed) return;
+        if (active) {
+          unawaited(stop(reason));
+        } else {
+          startupFailure = reason;
+        }
+      };
+    }
     groupName = group;
     groupId = group == null ? null : room ?? freshId();
     busy = true;
@@ -233,18 +262,33 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       await radio.start(host, _receive, (p) {
+        if (_disposed) return;
         nearby[p.id] = p;
         notifyListeners();
       }, _lost);
+      if (startupFailure != null) throw StateError(startupFailure!);
+      if (_disposed) {
+        await radio.stop();
+        return;
+      }
       active = true;
     } catch (e) {
       await radio.stop();
-      error = e is StateError
-          ? e.message
-          : 'Bluetooth unavailable. Check permissions and try again.';
+      nearby.clear();
+      error = switch (e) {
+        StateError() => e.message,
+        PlatformException(
+          code: 'permission' || 'off' || 'location' || 'listen' || 'bluetooth',
+        ) =>
+          e.message ?? 'Check Bluetooth permissions.',
+        _ =>
+          hosting
+              ? 'Could not broadcast. Try hosting on the other phone.'
+              : 'Bluetooth scan could not start. Check permissions and try again.',
+      };
     } finally {
       busy = false;
-      notifyListeners();
+      _refresh();
     }
   }
 
@@ -265,7 +309,11 @@ class AppState extends ChangeNotifier {
         });
       }
     } catch (_) {
-      await stop('Could not join. Move closer and try again.');
+      await stop(
+        paired
+            ? 'Could not connect. Start a paired chat on the other phone first.'
+            : 'Could not join. Move closer and try again.',
+      );
     } finally {
       busy = false;
       notifyListeners();

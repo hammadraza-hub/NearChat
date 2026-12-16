@@ -495,6 +495,50 @@ class NearbyScreen extends StatelessWidget {
   final AppState state;
   final ValueChanged<Conversation> open;
   final VoidCallback group;
+  Future<void> showPaired(BuildContext context) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Paired phones',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'For two Android phones. Pair them in Bluetooth settings first. Then open Paired phones in NearChat on both devices.',
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(context, 'host'),
+                icon: const Icon(Icons.bluetooth),
+                label: const Text('Start paired chat'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => Navigator.pop(context, 'join'),
+                icon: const Icon(Icons.devices),
+                label: const Text('Choose paired phone'),
+              ),
+              TextButton(
+                onPressed: state.openBluetoothSettings,
+                child: const Text('Bluetooth settings'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (choice == null || !context.mounted) return;
+    if (state.active) await state.stop();
+    if (context.mounted) {
+      await state.start(hosting: choice == 'host', usePaired: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = state;
@@ -515,11 +559,13 @@ class NearbyScreen extends StatelessWidget {
               : s.current != null
               ? 'Connected'
               : s.host && s.active
-              ? (s.groupName ?? 'Private chat')
+              ? (s.paired
+                    ? 'Waiting for paired phone'
+                    : s.groupName ?? 'Broadcasting chat')
               : s.joining != null
               ? 'Waiting for approval'
               : s.active
-              ? 'Looking for chats'
+              ? (s.paired ? 'Paired devices' : 'Looking for chats')
               : 'Chat nearby',
           textAlign: TextAlign.center,
           style: Theme.of(context).textTheme.headlineSmall,
@@ -530,11 +576,15 @@ class NearbyScreen extends StatelessWidget {
               ? 'Choose a sample contact to try the chat.'
               : s.active
               ? (s.host
-                    ? 'Approve requests here. Keep this app open.'
-                    : s.joining == null
-                    ? 'Ask your friend to start a chat.'
-                    : 'Stay close to the host.')
-              : 'One person starts a chat. Everyone else taps Find a chat.',
+                    ? s.paired
+                          ? 'On the other phone, tap Paired phones, then Choose paired phone. Accept the request here.'
+                          : 'Keep this screen open. On the other phone tap Find a chat, then Join. Accept the request here.'
+                    : s.joining != null
+                    ? 'Stay close to the host.'
+                    : s.paired
+                    ? 'Choose the Android phone running Start paired chat. This list includes saved devices that may be offline.'
+                    : 'Keep both screens on. On the other phone, tap Start a chat.')
+              : 'On one phone tap Start a chat. On the other tap Find a chat.',
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 22),
@@ -576,6 +626,12 @@ class NearbyScreen extends StatelessWidget {
             icon: const Icon(Icons.bluetooth_searching),
             label: const Text('Find a chat'),
           ),
+          if (s.supportsPaired)
+            OutlinedButton.icon(
+              onPressed: () => showPaired(context),
+              icon: const Icon(Icons.devices),
+              label: const Text('Paired phones'),
+            ),
           TextButton.icon(
             onPressed: group,
             icon: const Icon(Icons.group_add),
@@ -597,10 +653,15 @@ class NearbyScreen extends StatelessWidget {
                 onTap: () => open(s.current!),
               ),
             ),
-          if (!s.host && s.joining == null) ...[
-            if (s.nearby.isEmpty)
+          if (!s.host && s.joining == null && s.current == null) ...[
+            if (s.nearby.isEmpty && !s.paired) ...[
+              const LinearProgressIndicator(),
+              const SizedBox(height: 12),
+              const Text('Scanning for NearChat…', textAlign: TextAlign.center),
+            ],
+            if (s.paired && s.nearby.isEmpty)
               const Text(
-                'No chats found yet. Keep both phones nearby.',
+                'No paired phones. Pair the two phones in Bluetooth settings, then refresh.',
                 textAlign: TextAlign.center,
               ),
             for (final p in s.nearby.values)
@@ -613,6 +674,34 @@ class NearbyScreen extends StatelessWidget {
                   ),
                 ),
               ),
+          ],
+          if (!s.busy &&
+              s.current == null &&
+              s.supportsPaired &&
+              s.requests.isEmpty &&
+              s.groupName == null) ...[
+            if (!s.paired)
+              TextButton.icon(
+                onPressed: () => showPaired(context),
+                icon: const Icon(Icons.devices),
+                label: const Text('Paired phones'),
+              ),
+            if (s.paired && !s.host) ...[
+              TextButton.icon(
+                onPressed: () async {
+                  await s.stop();
+                  if (context.mounted) {
+                    await s.start(hosting: false, usePaired: true);
+                  }
+                },
+                icon: const Icon(Icons.refresh),
+                label: const Text('Refresh paired devices'),
+              ),
+              TextButton(
+                onPressed: s.openBluetoothSettings,
+                child: const Text('Bluetooth settings'),
+              ),
+            ],
           ],
           for (final p in s.connected.values)
             ListTile(
