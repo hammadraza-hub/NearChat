@@ -1,0 +1,210 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:nearchat/domain/chat.dart';
+import 'package:nearchat/services/frames.dart';
+import 'package:nearchat/state/app_state.dart';
+import 'package:nearchat/ui/message_ticks.dart';
+import 'package:nearchat/ui/screens.dart';
+import 'offline_test.dart' show Memory, Wire;
+
+class HoldAck extends Wire {
+  HoldAck(super.id);
+  final held = <Packet>[];
+  bool hold = false;
+  @override
+  Future<void> send(String link, Packet data) async {
+    if (hold && data['t'] == 'ack') {
+      held.add(data);
+      return;
+    }
+    await super.send(link, data);
+  }
+}
+
+class Pair {
+  final a = Wire('a'), b = HoldAck('b'), c = HoldAck('c');
+  late AppState host, bob, guest;
+  final book = Memory();
+  Future<void> open({bool group = false}) async {
+    final prefs = await SharedPreferences.getInstance();
+    host = AppState(prefs, transport: a, history: book);
+    bob = AppState(prefs, transport: b);
+    guest = AppState(prefs, transport: c);
+    a.endpoints.addAll({'b': b, 'c': c});
+    b.endpoints['a'] = a;
+    c.endpoints['a'] = a;
+    await host.setName('Ali');
+    await bob.setName('Bilal');
+    await guest.setName('Sara');
+    await connect(group);
+  }
+
+  Future<void> connect(bool group) async {
+    await host.start(hosting: true, group: group ? 'Trip' : null);
+    await bob.start(hosting: false);
+    await bob.join('a');
+    await host.answer('b', true);
+    if (group) {
+      await guest.start(hosting: false);
+      await guest.join('a');
+      await host.answer('c', true);
+    }
+  }
+
+  void close() {
+    for (final state in [host, bob, guest]) {
+      state.dispose();
+    }
+  }
+}
+
+void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+  test(
+    'sent, delivered and read are independent, durable, and monotonic',
+    () async {
+      final p = Pair();
+      await p.open();
+      addTearDown(p.close);
+      p.b.hold = true;
+      p.host.send(p.host.current!, 'Hello');
+      final mine = p.host.current!.messages.single;
+      await Future<void>.delayed(Duration.zero);
+      expect(mine.status, MessageStatus.sent);
+      p.b.hold = false;
+      await p.b.send('a', p.b.held.single);
+      expect(mine.status, MessageStatus.delivered);
+      expect(p.bob.current!.unread, 1);
+      p.bob.markRead(p.bob.current!, p.bob.current!.messages.single);
+      expect(mine.status, MessageStatus.read);
+      expect(p.bob.current!.unread, 0);
+      await p.b.send('a', p.b.held.single);
+      expect(mine.status, MessageStatus.read);
+      await Future<void>.delayed(Duration.zero);
+      final restored = AppState(
+        await SharedPreferences.getInstance(),
+        history: p.book,
+      );
+      await restored.load();
+      expect(
+        restored.conversations.single.messages.single.status,
+        MessageStatus.read,
+      );
+      restored.dispose();
+    },
+  );
+  test('offline reads wait for the same peer to reconnect', () async {
+    final p = Pair();
+    await p.open();
+    addTearDown(p.close);
+    p.host.send(p.host.current!, 'Hello');
+    final mine = p.host.current!.messages.single;
+    final other = p.bob.current!;
+    await p.host.stop();
+    await p.bob.stop();
+    p.bob.markRead(other, other.messages.single);
+    expect(mine.status, MessageStatus.delivered);
+    expect(other.messages.single.reportDue, isTrue);
+    await p.connect(false);
+    expect(mine.status, MessageStatus.read);
+    expect(other.messages.single.reportDue, isFalse);
+  });
+  test(
+    'group waits for every recipient, including the host of a relay',
+    () async {
+      final p = Pair();
+      await p.open(group: true);
+      addTearDown(p.close);
+      p.c.hold = true;
+      p.bob.send(p.bob.current!, 'Group from guest');
+      final mine = p.bob.current!.messages.single;
+      expect(mine.status, MessageStatus.receivedByHost);
+      p.c.hold = false;
+      await p.c.send('a', p.c.held.single);
+      expect(mine.status, MessageStatus.delivered);
+      p.guest.markRead(p.guest.current!, p.guest.current!.messages.single);
+      expect(mine.status, MessageStatus.delivered);
+      p.host.markRead(p.host.current!, p.host.current!.messages.single);
+      expect(mine.status, MessageStatus.read);
+      p.host.send(p.host.current!, 'Group from host');
+      final fromHost = p.host.current!.messages.last;
+      p.bob.markRead(p.bob.current!, p.bob.current!.messages.last);
+      await p.b.send('a', {'t': 'read', 'id': fromHost.id});
+      expect(fromHost.status, MessageStatus.delivered);
+      p.guest.markRead(p.guest.current!, p.guest.current!.messages.last);
+      expect(fromHost.status, MessageStatus.read);
+    },
+  );
+  testWidgets('only foreground and visible bubbles report reads', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final p = Pair();
+    await p.open();
+    final chat = p.host.current!;
+    for (int i = 0; i < 24; i++) {
+      p.host.send(chat, 'Message $i');
+    }
+    await t.pumpWidget(
+      MaterialApp(
+        home: ChatScreen(state: p.bob, chat: p.bob.current!),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(chat.messages.first.status, MessageStatus.delivered);
+    expect(
+      chat.messages.last.status,
+      MessageStatus.read,
+      reason:
+          'lifecycle ${t.binding.lifecycleState}, unread ${p.bob.current!.unread}, visible ${find.byType(ReadOnScreen).evaluate().length}',
+    );
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    p.host.send(chat, 'Behind');
+    await t.pump();
+    expect(chat.messages.last.status, MessageStatus.delivered);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(chat.messages.last.status, MessageStatus.read);
+    await t.tap(find.byTooltip('Chat details'));
+    await t.pumpAndSettle();
+    p.host.send(chat, 'Covered');
+    await t.pumpAndSettle();
+    expect(chat.messages.last.status, MessageStatus.delivered);
+    await t.tapAt(const Offset(12, 10));
+    await t.pumpAndSettle();
+    expect(chat.messages.last.status, MessageStatus.read);
+    await t.pumpWidget(const SizedBox());
+    p.close();
+  });
+  testWidgets('sent uses one tick, delivered two grey and read two blue', (
+    t,
+  ) async {
+    final m = ChatMessage(
+      id: freshId(),
+      text: 'Test',
+      isMine: true,
+      sentAt: DateTime.now(),
+    );
+    Future<Icon> show(MessageStatus status) async {
+      m.status = status;
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: MessageTicks(message: m)),
+        ),
+      );
+      return t.widget<Icon>(find.byType(Icon));
+    }
+
+    final sent = await show(MessageStatus.sent);
+    final delivered = await show(MessageStatus.delivered);
+    final seen = await show(MessageStatus.read);
+    expect(sent.icon, Icons.done_rounded);
+    expect(delivered.icon, Icons.done_all_rounded);
+    expect(sent.color, delivered.color);
+    expect(seen.icon, Icons.done_all_rounded);
+    expect(seen.color, const Color(0xFF0075CB));
+  });
+}

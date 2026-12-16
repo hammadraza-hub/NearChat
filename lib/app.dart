@@ -1,0 +1,134 @@
+import 'package:material_ui/material_ui.dart';
+import 'state/app_state.dart';
+import 'ui/screens.dart';
+import 'ui/splash.dart';
+import 'package:flutter/services.dart';
+
+class NearChatApp extends StatelessWidget {
+  const NearChatApp({super.key, required this.state});
+  final AppState state;
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: state,
+    builder: (context, _) => MaterialApp(
+      title: 'NearChat',
+      debugShowCheckedModeBanner: false,
+      themeMode: state.darkMode ? ThemeMode.dark : ThemeMode.light,
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
+      home: EntryScreen(state: state),
+    ),
+  );
+
+  ThemeData _theme(Brightness brightness) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF246BFD),
+      brightness: brightness,
+    );
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: brightness == Brightness.light
+          ? const Color(0xFFF7F9FD)
+          : const Color(0xFF101522),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
+      ),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: skyBlue,
+        foregroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        iconTheme: IconThemeData(color: Colors.white),
+        actionsIconTheme: IconThemeData(color: Colors.white),
+        systemOverlayStyle: SystemUiOverlayStyle.light,
+        titleTextStyle: TextStyle(
+          color: Colors.white,
+          fontSize: 21,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.3,
+        ),
+        centerTitle: false,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+      ),
+    );
+  }
+}
+
+/// Start storage work immediately, in parallel with the one-time intro.
+class NearChatStartup extends StatefulWidget {
+  const NearChatStartup({super.key, required this.load});
+  final Future<AppState> Function() load;
+  @override
+  State<NearChatStartup> createState() => _NearChatStartupState();
+}
+
+class _NearChatStartupState extends State<NearChatStartup> {
+  AppState? state;
+  bool failed = false, introDone = false;
+  @override
+  void initState() {
+    super.initState();
+    _open();
+  }
+
+  Future<void> _open() async {
+    try {
+      final result = await widget.load();
+      if (mounted) {
+        setState(() => state = result);
+      } else {
+        result.dispose();
+      }
+    } catch (_) {
+      if (mounted) setState(() => failed = true);
+    }
+  }
+
+  void _finish() {
+    if (mounted && !introDone) setState(() => introDone = true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (failed) {
+      return const MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(
+          body: Center(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Text(
+                'NearChat could not load local settings. Please restart the app.',
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    if (state != null && (introDone || reduced)) {
+      return NearChatApp(state: state!);
+    }
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'NearChat',
+      home: Material(
+        color: skyBlue,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _finish,
+          child: TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0.0, end: 1.0),
+            duration: const Duration(milliseconds: 1500),
+            onEnd: _finish,
+            builder: (_, progress, _) =>
+                SplashScreen(progress: reduced || introDone ? 1 : progress),
+          ),
+        ),
+      ),
+    );
+  }
+}
