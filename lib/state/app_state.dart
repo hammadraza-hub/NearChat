@@ -152,6 +152,8 @@ class AppState extends ChangeNotifier {
   bool _autoStarted = false, _autoAttempt = false, _autoConnecting = false;
   bool get reconnecting => _autoAttempt && current == null;
   Timer? _reconnectTimer;
+  Timer? _candidateTimer;
+  final _recentReconnectLinks = <String>[];
   int _reconnectEpoch = 0, _reconnectFailures = 0;
   String? _autoClientNonce, _autoHostNonce;
   final _reconnectCapabilities = <String>{};
@@ -455,11 +457,22 @@ class AppState extends ChangeNotifier {
         return;
       }
       if (automaticJoin) {
-        _autoClientNonce = freshId();
+        final target = reconnectTarget!;
+        final nonce = _autoClientNonce = freshId();
         await radio.send(link, {
           't': 'reconnect',
-          'id': identity,
-          'nonce': _autoClientNonce,
+          if (link == target.link)
+            'id': identity
+          else
+            'lookup': reconnectProof(
+              target.key,
+              'lookup',
+              target.peer.id,
+              identity,
+              nonce,
+              '',
+            ),
+          'nonce': nonce,
         });
       } else {
         await radio.send(link, {
@@ -469,9 +482,13 @@ class AppState extends ChangeNotifier {
           'reconnect': 1,
         });
       }
-      if (joining != null && current == null) {
-        _approval = Timer(const Duration(seconds: 60), () {
-          unawaited(stop('No response from the host.', _autoAttempt));
+      if (sessionGeneration == _generation &&
+          joining == link &&
+          current == null) {
+        _approval = Timer(Duration(seconds: automaticJoin ? 10 : 60), () {
+          if (sessionGeneration == _generation && current == null) {
+            unawaited(stop('No response from the host.', automaticJoin));
+          }
         });
       }
     } catch (_) {
@@ -484,8 +501,10 @@ class AppState extends ChangeNotifier {
         );
       }
     } finally {
-      busy = false;
-      notifyListeners();
+      if (sessionGeneration == _generation) {
+        busy = false;
+        _refresh();
+      }
     }
   }
 
@@ -634,6 +653,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> stop([String? reason, bool retry = false]) async {
+    _candidateTimer?.cancel();
+    _candidateTimer = null;
+    if (!retry) _recentReconnectLinks.clear();
     final meshSession = _detachMesh();
     connectionNotice = null;
     _reconnectTimer?.cancel();
@@ -909,6 +931,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _candidateTimer?.cancel();
     _disposed = true;
     _reconnectEpoch++;
     _reconnectTimer?.cancel();

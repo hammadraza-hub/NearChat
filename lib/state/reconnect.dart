@@ -89,12 +89,45 @@ extension AutomaticReconnect on AppState {
         target == null ||
         target.host ||
         joining != null ||
-        !nearby.containsKey(target.link) ||
+        nearby.isEmpty ||
         isBlocked(target.peer.id)) {
       return;
     }
+    if (nearby.containsKey(target.link) &&
+        (target.paired || !_recentReconnectLinks.contains(target.link))) {
+      _connectCandidate(target.link);
+    } else if (!target.paired && _candidateTimer == null) {
+      // Collect service matches briefly so the first advertiser cannot starve
+      // the real phone if the saved address changed.
+      _candidateTimer = Timer(const Duration(seconds: 2), () {
+        _candidateTimer = null;
+        if (!_autoAttempt ||
+            !active ||
+            busy ||
+            joining != null ||
+            nearby.isEmpty ||
+            !autoReconnectEnabled ||
+            isBlocked(target.peer.id)) {
+          return;
+        }
+        final next =
+            nearby.keys
+                .where((id) => !_recentReconnectLinks.contains(id))
+                .firstOrNull ??
+            _recentReconnectLinks.firstWhere(nearby.containsKey);
+        _connectCandidate(next);
+      });
+    }
+  }
+
+  void _connectCandidate(String link) {
+    _candidateTimer?.cancel();
+    _candidateTimer = null;
+    _recentReconnectLinks.remove(link);
+    _recentReconnectLinks.add(link);
+    if (_recentReconnectLinks.length > 64) _recentReconnectLinks.removeAt(0);
     _autoConnecting = true;
-    unawaited(join(target.link));
+    unawaited(join(link));
   }
 
   bool _handleReconnectPacket(String link, Packet packet) {
@@ -108,9 +141,23 @@ extension AutomaticReconnect on AppState {
           groupId != null ||
           full ||
           isBlocked(target.peer.id) ||
-          packet['id'] != target.peer.id ||
           nonce is! String ||
           !RegExp(r'^[0-9a-f]{32}$').hasMatch(nonce)) {
+        _write(link, {'t': 'no'});
+        return true;
+      }
+      if (packet['id'] != target.peer.id &&
+          !matchesProof(
+            reconnectProof(
+              target.key,
+              'lookup',
+              identity,
+              target.peer.id,
+              nonce,
+              '',
+            ),
+            packet['lookup'],
+          )) {
         _write(link, {'t': 'no'});
         return true;
       }
@@ -216,6 +263,22 @@ extension AutomaticReconnect on AppState {
   }
 
   void _onReconnected(Peer peer) {
+    _recentReconnectLinks.clear();
+    final target = reconnectTarget;
+    final link = joining;
+    if (!host && target != null && link != null && target.link != link) {
+      unawaited(
+        _saveReconnect(
+          ReconnectTarget(
+            peer: peer,
+            key: target.key,
+            host: false,
+            paired: paired,
+            link: link,
+          ),
+        ).catchError((Object _) {}),
+      );
+    }
     _reconnectTimer?.cancel();
     _reconnectFailures = 0;
     _autoAttempt = false;

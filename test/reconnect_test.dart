@@ -34,7 +34,8 @@ class MemoryPreferences implements SharedPreferences {
 
 class AutoRadio implements Radio {
   AutoRadio(this.id);
-  final String id;
+  String id;
+  String? unrelatedAdvertiser;
   AutoRadio? other;
   late Receive receive;
   late void Function(String) lost;
@@ -49,7 +50,11 @@ class AutoRadio implements Radio {
   ) async {
     receive = onPacket;
     lost = onLost;
-    if (!host && other != null) found(Peer(other!.id, other!.id));
+    if (!host && other != null) {
+      final unrelated = unrelatedAdvertiser;
+      if (unrelated != null) found(Peer(unrelated, 'Bluetooth Chat'));
+      found(Peer(other!.id, other!.id));
+    }
   }
 
   @override
@@ -60,6 +65,10 @@ class AutoRadio implements Radio {
   @override
   Future<void> send(String link, Packet data) async {
     sent.add(data);
+    if (unrelatedAdvertiser != null && link == unrelatedAdvertiser) {
+      receive(link, {'t': 'no'});
+      return;
+    }
     if (other == null) return;
     final decoder = FrameDecoder();
     for (final part in frames(data)) {
@@ -236,6 +245,47 @@ void main() {
     if (host.active) await host.stop();
   });
 
+  testWidgets(
+    'rotated BLE address reconnects to the verified contact after an unrelated advertiser',
+    (tester) async {
+      final a = AutoRadio('old-address'), b = AutoRadio('guest');
+      a.other = b;
+      b.other = a;
+      final host = AppState(MemoryPreferences(), transport: a);
+      final guest = AppState(MemoryPreferences(), transport: b);
+      addTearDown(host.dispose);
+      addTearDown(guest.dispose);
+      await host.setName('Ali');
+      await guest.setName('Sara');
+      await host.start(hosting: true);
+      await guest.start(hosting: false);
+      await guest.join(a.id);
+      await host.answer(b.id, true);
+      await tester.pump();
+      final chat = guest.current!;
+      final savedKey = guest.reconnectTarget!.key;
+      a.lost(b.id);
+      b.lost(a.id);
+      a.id = 'new-address';
+      b.unrelatedAdvertiser = 'other-phone';
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 2));
+      expect(guest.current, isNull);
+      expect(guest.reconnectTarget!.link, 'old-address');
+      expect(b.sent.last.containsKey('id'), isFalse);
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(guest.current, same(chat));
+      expect(guest.reconnectTarget!.link, 'new-address');
+      expect(guest.reconnectTarget!.key, savedKey);
+      expect(b.joins, 3);
+      await host.stop();
+      await guest.stop();
+    },
+  );
+
   testWidgets('a disconnect during connection still schedules a retry', (
     tester,
   ) async {
@@ -265,6 +315,7 @@ void main() {
     previous.completeError(StateError('Disconnected'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 6));
+    await tester.pump(const Duration(seconds: 2)); // Collect nearby candidates.
     await tester.pump();
     expect(radio.joins, 2);
     await state.stop();
