@@ -11,7 +11,7 @@ void main() {
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'legal.acceptedTermsVersion': 1});
       final state = AppState(await SharedPreferences.getInstance());
       await tester.pumpWidget(NearChatApp(state: state));
       await tester.enterText(find.byType(TextFormField), 'Ayesha');

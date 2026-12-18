@@ -32,7 +32,10 @@ void main() {
   setUp(() {
     calls.clear();
     sent.clear();
-    SharedPreferences.setMockInitialValues({'profile.name': 'Ali'});
+    SharedPreferences.setMockInitialValues({
+      'profile.name': 'Ali',
+      'legal.acceptedTermsVersion': 1,
+    });
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       if (call.method == 'list') return {address: 'Sara phone'};
@@ -62,6 +65,15 @@ void main() {
     expect(calls.last.method, 'stop');
     await emit('found', 'late');
     expect(found, [address]);
+    await scan.close();
+  });
+
+  testWidgets('background scan requests the filtered scan mode', (
+    tester,
+  ) async {
+    final scan = AndroidNearby();
+    await scan.scan('service', (_) async {}, fail, filtered: true);
+    expect(calls.last.method, 'scanFiltered');
     await scan.close();
   });
 

@@ -7,6 +7,8 @@ import 'frames.dart';
 /// Android owns foreground scan callbacks and the optional paired socket.
 /// The BLE GATT connection still uses the same channel as iOS.
 class AndroidNearby {
+  AndroidNearby({this.onScanFinished});
+  final void Function()? onScanFinished;
   static const channel = MethodChannel('nearchat/nearby');
   final _decoder = FrameDecoder();
   final _seen = <String>{};
@@ -17,15 +19,20 @@ class AndroidNearby {
 
   static Future<void> settings() => channel.invokeMethod<void>('settings');
 
-  Future<void> prepare(String mode) async {
-    await channel.invokeMethod<void>('prepare', mode);
+  Future<void> prepare(String mode, {bool requestPermission = true}) async {
+    await channel.invokeMethod<void>(
+      requestPermission ? 'prepare' : 'check',
+      mode,
+    );
   }
 
   Future<void> scan(
     String service,
     Future<void> Function(String) register,
-    void Function(String) fail,
-  ) async {
+    void Function(String) fail, {
+    bool filtered = false,
+    bool mesh = false,
+  }) async {
     _scanning = true;
     channel.setMethodCallHandler((call) async {
       if (!_scanning || _closed) return;
@@ -45,16 +52,20 @@ class AndroidNearby {
         }
       }
     });
-    await channel.invokeMethod<void>('scan', service);
-    if (!_scanning || _closed) return;
+    await channel.invokeMethod<void>(
+      filtered ? 'scanFiltered' : 'scan',
+      service,
+    );
+    if (!_scanning || _closed || mesh) return;
     _limit = Timer(const Duration(seconds: 25), () {
       if (!_scanning || _closed) return;
       if (_seen.isEmpty) {
         fail(
-          'No NearChat signal in 25 seconds. Keep both screens on, swap phones or use Paired phones.',
+          'No Bluetooth Chat signal in 25 seconds. Keep both screens on, swap phones or use Paired phones.',
         );
       } else {
         unawaited(stopScan());
+        onScanFinished?.call();
       }
     });
   }

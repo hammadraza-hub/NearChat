@@ -1,0 +1,227 @@
+part of 'app_state.dart';
+
+extension AutomaticReconnect on AppState {
+  bool get _shouldRetryReconnect {
+    final target = reconnectTarget;
+    return autoReconnectEnabled &&
+        target != null &&
+        !isBlocked(target.peer.id) &&
+        groupId == null &&
+        target.host == host &&
+        target.paired == paired &&
+        (current == null ||
+            current!.members.any((peer) => peer.id == target.peer.id));
+  }
+
+  Future<void> _saveReconnect(ReconnectTarget target) async {
+    if (!await preferences.setString(
+      'bluetooth.reconnectTarget',
+      target.encode(),
+    )) {
+      throw StateError('Could not save the paired phone.');
+    }
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        !(preferences.getBool('bluetooth.notificationAsked') ?? false)) {
+      await preferences.setBool('bluetooth.notificationAsked', true);
+      unawaited(ConnectionNotifications.prepare());
+    }
+  }
+
+  void beginAutoReconnect() {
+    if (_autoStarted) return;
+    _autoStarted = true;
+    _scheduleReconnect(immediate: true);
+  }
+
+  Future<void> setAutoReconnect(bool enabled) async {
+    if (!await preferences.setBool('bluetooth.autoReconnect', enabled)) {
+      throw StateError('Could not save auto-connect setting.');
+    }
+    _reconnectEpoch++;
+    _reconnectTimer?.cancel();
+    if (!enabled && _autoAttempt && current == null) await stop();
+    if (enabled) _scheduleReconnect(immediate: true);
+    _refresh();
+  }
+
+  void _scheduleReconnect({bool immediate = false}) {
+    final target = reconnectTarget;
+    if (_disposed ||
+        !autoReconnectEnabled ||
+        target == null ||
+        isBlocked(target.peer.id) ||
+        active ||
+        busy) {
+      return;
+    }
+    _reconnectTimer?.cancel();
+    final epoch = _reconnectEpoch;
+    final seconds = immediate ? 0 : (5 * (1 << _reconnectFailures.clamp(0, 3)));
+    if (!immediate) _reconnectFailures++;
+    _reconnectTimer = Timer(Duration(seconds: seconds), () async {
+      if (_disposed ||
+          epoch != _reconnectEpoch ||
+          active ||
+          busy ||
+          !autoReconnectEnabled ||
+          isBlocked(target.peer.id)) {
+        return;
+      }
+      _autoAttempt = true;
+      await start(hosting: target.host, usePaired: target.paired);
+      if (!_disposed && _autoAttempt && active && !host && current == null) {
+        _reconnectTimer = Timer(const Duration(seconds: 30), () {
+          if (_autoAttempt && current == null && active && joining == null) {
+            unawaited(stop('Waiting for the saved phone.', true));
+          }
+        });
+      }
+    });
+  }
+
+  void _tryAutoJoin() {
+    final target = reconnectTarget;
+    if (!_autoAttempt ||
+        _autoConnecting ||
+        !active ||
+        busy ||
+        host ||
+        target == null ||
+        target.host ||
+        joining != null ||
+        !nearby.containsKey(target.link) ||
+        isBlocked(target.peer.id)) {
+      return;
+    }
+    _autoConnecting = true;
+    unawaited(join(target.link));
+  }
+
+  bool _handleReconnectPacket(String link, Packet packet) {
+    final kind = packet['t'];
+    if (kind == 'reconnect' && host) {
+      final target = reconnectTarget;
+      final nonce = packet['nonce'];
+      if (target == null ||
+          !target.host ||
+          !autoReconnectEnabled ||
+          groupId != null ||
+          full ||
+          isBlocked(target.peer.id) ||
+          packet['id'] != target.peer.id ||
+          nonce is! String ||
+          !RegExp(r'^[0-9a-f]{32}$').hasMatch(nonce)) {
+        _write(link, {'t': 'no'});
+        return true;
+      }
+      final challenge = freshId();
+      _reconnectChallenges[link] = (nonce, challenge);
+      _write(link, {'t': 'challenge', 'host': identity, 'nonce': challenge});
+      return true;
+    }
+    if (kind == 'challenge' && !host && _autoAttempt && link == joining) {
+      final target = reconnectTarget;
+      final nonce = packet['nonce'];
+      final clientNonce = _autoClientNonce;
+      if (target == null ||
+          target.host ||
+          packet['host'] != target.peer.id ||
+          nonce is! String ||
+          !RegExp(r'^[0-9a-f]{32}$').hasMatch(nonce) ||
+          clientNonce == null ||
+          isBlocked(target.peer.id)) {
+        unawaited(stop('Could not verify the saved phone.', true));
+        return true;
+      }
+      _autoHostNonce = nonce;
+      _write(link, {
+        't': 'reconnectProof',
+        'proof': reconnectProof(
+          target.key,
+          'client',
+          target.peer.id,
+          identity,
+          clientNonce,
+          nonce,
+        ),
+      });
+      return true;
+    }
+    if (kind == 'reconnectProof' && host) {
+      final target = reconnectTarget;
+      final challenge = _reconnectChallenges.remove(link);
+      if (target == null ||
+          !target.host ||
+          challenge == null ||
+          full ||
+          groupId != null ||
+          isBlocked(target.peer.id)) {
+        _write(link, {'t': 'no'});
+        return true;
+      }
+      final (clientNonce, hostNonce) = challenge;
+      final expected = reconnectProof(
+        target.key,
+        'client',
+        identity,
+        target.peer.id,
+        clientNonce,
+        hostNonce,
+      );
+      if (!matchesProof(expected, packet['proof'])) {
+        _write(link, {'t': 'no'});
+        return true;
+      }
+      _reconnectProofs[link] = reconnectProof(
+        target.key,
+        'host',
+        identity,
+        target.peer.id,
+        clientNonce,
+        hostNonce,
+      );
+      connected[link] = target.peer;
+      current = _chat('dm-${target.peer.id}', target.peer.name, [target.peer]);
+      _negotiateMedia(link, {'binaryMedia': 1});
+      _roster();
+      _syncReadReceipts(link);
+      _onReconnected(target.peer);
+      _refresh();
+      return true;
+    }
+    return false;
+  }
+
+  bool _verifyReconnectHost(Peer owner, Packet packet) {
+    final target = reconnectTarget;
+    final clientNonce = _autoClientNonce, hostNonce = _autoHostNonce;
+    if (target == null ||
+        owner.id != target.peer.id ||
+        target.host ||
+        clientNonce == null ||
+        hostNonce == null ||
+        isBlocked(owner.id) ||
+        packet['room'] != null) {
+      return false;
+    }
+    final expected = reconnectProof(
+      target.key,
+      'host',
+      owner.id,
+      identity,
+      clientNonce,
+      hostNonce,
+    );
+    return matchesProof(expected, packet['reconnectProof']);
+  }
+
+  void _onReconnected(Peer peer) {
+    _reconnectTimer?.cancel();
+    _reconnectFailures = 0;
+    _autoAttempt = false;
+    _autoConnecting = false;
+    connectionNotice = '${peer.name} connected automatically.';
+    unawaited(ConnectionNotifications.show(peer.name));
+    _refresh();
+  }
+}

@@ -115,7 +115,7 @@ class SplashScreen extends StatelessWidget {
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Text(
-                        'NearChat',
+                        'Bluetooth Chat',
                         style: TextStyle(
                           fontSize: compact ? 32 : 40,
                           fontWeight: FontWeight.w700,

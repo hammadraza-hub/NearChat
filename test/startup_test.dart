@@ -8,7 +8,7 @@ import 'package:nearchat/ui/splash.dart';
 
 void main() {
   setUp(() {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'legal.acceptedTermsVersion': 1});
   });
 
   testWidgets('Splash runs once and opens the saved profile in both themes', (
@@ -32,13 +32,13 @@ void main() {
     expect(find.byType(SplashScreen), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 850));
     expect(find.byType(SplashScreen), findsOneWidget);
-    expect(find.text('NearChat'), findsOneWidget);
+    expect(find.text('Bluetooth Chat'), findsOneWidget);
     await tester.pumpAndSettle();
     for (final dark in [false, true]) {
       await state.setDarkMode(dark);
       await tester.pumpAndSettle();
       expect(find.byType(SplashScreen), findsNothing);
-      final title = tester.element(find.text('NearChat'));
+      final title = tester.element(find.text('Bluetooth Chat'));
       expect(Theme.of(title).appBarTheme.backgroundColor, skyBlue);
       expect(Theme.of(title).appBarTheme.foregroundColor, Colors.white);
       expect(

@@ -78,11 +78,16 @@ class IncomingMedia {
   final Uint8List bytes;
   int filled = 0;
   double get progress => filled / bytes.length;
-  bool append(int offset, String encoded) {
-    if (offset != filled || encoded.length > 4 * ((chunkSize + 2) ~/ 3)) {
+  bool append(int offset, Object? encoded) {
+    if (offset != filled || filled >= bytes.length) {
       throw const FormatException('Unexpected chunk');
     }
-    final part = base64Decode(encoded);
+    final part = switch (encoded) {
+      Uint8List data => data,
+      String text when text.length <= 4 * ((chunkSize + 2) ~/ 3) =>
+        base64Decode(text),
+      _ => throw const FormatException('Invalid media data'),
+    };
     if (part.length != (bytes.length - filled).clamp(1, chunkSize)) {
       throw const FormatException('Unexpected media length');
     }

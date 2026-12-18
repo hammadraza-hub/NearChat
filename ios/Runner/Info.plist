@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>NearChat</string>
+	<string>Bluetooth Chat</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Take a photo to share in a nearby chat.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
@@ -15,7 +15,12 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Record a voice note for a nearby chat.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>NearChat uses Bluetooth to find nearby chats and exchange messages with people you choose.</string>
+	<string>Bluetooth Chat uses Bluetooth to find nearby chats and exchange messages with people you choose.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+		<string>bluetooth-peripheral</string>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -23,7 +28,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>nearchat</string>
+	<string>Bluetooth Chat</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

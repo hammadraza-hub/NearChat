@@ -1,12 +1,35 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nearchat/domain/chat.dart';
+import 'package:nearchat/domain/media.dart';
 import 'package:nearchat/services/frames.dart';
+import 'package:nearchat/services/chat_transport.dart' show Receive;
+import 'package:nearchat/services/media_vault.dart';
 import 'package:nearchat/state/app_state.dart';
 import 'package:nearchat/ui/message_ticks.dart';
 import 'package:nearchat/ui/screens.dart';
 import 'offline_test.dart' show Memory, Wire;
+
+class MemoryVault implements MediaVault {
+  final files = <String, Uint8List>{};
+
+  @override
+  Future<void> put(Attachment asset, Uint8List data) async {
+    files[asset.digest] = Uint8List.fromList(data);
+  }
+
+  @override
+  Future<Uint8List> read(Attachment asset) async => files[asset.digest]!;
+
+  @override
+  Future<void> remove(Attachment asset) async {
+    files.remove(asset.digest);
+  }
+}
 
 class HoldAck extends Wire {
   HoldAck(super.id);
@@ -18,6 +41,53 @@ class HoldAck extends Wire {
       held.add(data);
       return;
     }
+    await super.send(link, data);
+  }
+}
+
+class MediaWire extends Wire {
+  MediaWire(super.id);
+  @override
+  Future<void> send(String link, Packet data) async {
+    final decoder = FrameDecoder();
+    for (final part in frames(data)) {
+      for (final decoded in decoder.add(part)) {
+        endpoints[link]!.receive(id, decoded);
+      }
+    }
+  }
+}
+
+class HoldingMediaWire extends MediaWire {
+  HoldingMediaWire(super.id);
+  bool hold = false;
+
+  @override
+  Future<void> send(String link, Packet data) async {
+    if (hold && data['t'] == 'ack') return;
+    await super.send(link, data);
+  }
+}
+
+class HostWithLostReceipt extends Wire {
+  HostWithLostReceipt(super.id);
+  late void Function(String) lost;
+  bool dropDelivery = true;
+
+  @override
+  Future<void> start(
+    bool host,
+    Receive onPacket,
+    void Function(Peer) found,
+    void Function(String) onLost,
+  ) async {
+    lost = onLost;
+    await super.start(host, onPacket, found, onLost);
+  }
+
+  @override
+  Future<void> send(String link, Packet data) async {
+    if (dropDelivery && link == 'b' && data['t'] == 'allDelivered') return;
     await super.send(link, data);
   }
 }
@@ -134,6 +204,140 @@ void main() {
       expect(fromHost.status, MessageStatus.delivered);
       p.guest.markRead(p.guest.current!, p.guest.current!.messages.last);
       expect(fromHost.status, MessageStatus.read);
+    },
+  );
+  testWidgets('group retry relays only to original missing recipients', (
+    t,
+  ) async {
+    final p = Pair();
+    await p.open(group: true);
+    addTearDown(p.close);
+    p.c.hold = true;
+    p.bob.send(p.bob.current!, 'Please retry');
+    final message = p.bob.current!.messages.single;
+    await t.pump();
+    expect(message.status, MessageStatus.receivedByHost);
+    expect(p.guest.current!.messages, hasLength(1));
+
+    final lateRadio = Wire('d');
+    p.a.endpoints['d'] = lateRadio;
+    lateRadio.endpoints['a'] = p.a;
+    final late = AppState(
+      await SharedPreferences.getInstance(),
+      transport: lateRadio,
+    );
+    addTearDown(late.dispose);
+    await late.setName('Dua');
+    await late.start(hosting: false);
+    await late.join('a');
+    await p.host.answer('d', true);
+    expect(late.current!.messages, isEmpty);
+
+    await t.pump(const Duration(seconds: 46));
+    expect(message.status, MessageStatus.failed);
+    p.c.hold = false;
+    p.bob.send(p.bob.current!, message.text, retry: message);
+    await t.pump();
+    expect(message.status, MessageStatus.delivered);
+    expect(p.guest.current!.messages, hasLength(1));
+    expect(late.current!.messages, isEmpty);
+  });
+
+  testWidgets(
+    'group voice retry completes after a recipient acknowledgement is lost',
+    (t) async {
+      final prefs = await SharedPreferences.getInstance();
+      final a = MediaWire('a'),
+          b = MediaWire('b'),
+          c = HoldingMediaWire('c')..hold = true;
+      a.endpoints.addAll({'b': b, 'c': c});
+      b.endpoints['a'] = a;
+      c.endpoints['a'] = a;
+      final host = AppState(prefs, transport: a, mediaVault: MemoryVault());
+      final sender = AppState(prefs, transport: b, mediaVault: MemoryVault());
+      final other = AppState(prefs, transport: c, mediaVault: MemoryVault());
+      addTearDown(host.dispose);
+      addTearDown(sender.dispose);
+      addTearDown(other.dispose);
+      await host.setName('Host');
+      await sender.setName('Sender');
+      await other.setName('Other');
+      await host.start(hosting: true, group: 'Friends');
+      await sender.start(hosting: false);
+      await sender.join('a');
+      await host.answer('b', true);
+      await other.start(hosting: false);
+      await other.join('a');
+      await host.answer('c', true);
+      final bytes = Uint8List(100)..setAll(4, ascii.encode('ftypM4A '));
+      final audio = Attachment.describe(voiceMime, bytes, seconds: 2);
+      await sender.sendMedia(sender.current!, audio, bytes);
+      await t.pump();
+      final message = sender.current!.messages.single;
+      expect(message.status, MessageStatus.receivedByHost);
+      expect(other.current!.messages, hasLength(1));
+      await t.pump(const Duration(seconds: 46));
+      expect(message.status, MessageStatus.failed);
+      c.hold = false;
+      sender.send(sender.current!, message.text, retry: message);
+      await t.pump();
+      expect(message.status, MessageStatus.delivered);
+      expect(other.current!.messages, hasLength(1));
+      expect(await other.vault.read(audio), bytes);
+    },
+  );
+
+  test(
+    'a group message awaiting final delivery becomes retryable on restart',
+    () {
+      final message = ChatMessage(
+        id: freshId(),
+        text: 'Pending group delivery',
+        isMine: true,
+        sentAt: DateTime.now(),
+        status: MessageStatus.receivedByHost,
+      );
+      final restored = ChatMessage.from(message.toJson());
+      expect(restored.status, MessageStatus.failed);
+    },
+  );
+  test(
+    'group delivery confirmation is resent when the sender rejoins',
+    () async {
+      final prefs = await SharedPreferences.getInstance();
+      final a = HostWithLostReceipt('a'), b = Wire('b'), c = Wire('c');
+      a.endpoints.addAll({'b': b, 'c': c});
+      b.endpoints['a'] = a;
+      c.endpoints['a'] = a;
+      final host = AppState(prefs, transport: a);
+      final sender = AppState(prefs, transport: b);
+      final other = AppState(prefs, transport: c);
+      addTearDown(host.dispose);
+      addTearDown(sender.dispose);
+      addTearDown(other.dispose);
+      await host.setName('Host');
+      await sender.setName('Sender');
+      await other.setName('Other');
+      await host.start(hosting: true, group: 'Friends');
+      await sender.start(hosting: false);
+      await sender.join('a');
+      await host.answer('b', true);
+      await other.start(hosting: false);
+      await other.join('a');
+      await host.answer('c', true);
+      sender.send(sender.current!, 'Delivered to the group');
+      final message = sender.current!.messages.single;
+      expect(message.status, MessageStatus.receivedByHost);
+      expect(other.current!.messages, hasLength(1));
+      await sender.stop();
+      a.lost('b');
+      expect(message.status, MessageStatus.failed);
+      a.dropDelivery = false;
+      await sender.start(hosting: false);
+      await sender.join('a');
+      await host.answer('b', true);
+      expect(message.status, MessageStatus.delivered);
+      expect(sender.current!.messages, hasLength(1));
     },
   );
   testWidgets('only foreground and visible bubbles report reads', (t) async {

@@ -1,0 +1,278 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nearchat/domain/chat.dart';
+import 'package:nearchat/domain/media.dart';
+import 'package:nearchat/services/frames.dart';
+import 'package:nearchat/state/app_state.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'bluetooth_mesh_router_test.dart' show FakeRadio;
+import 'offline_test.dart' show Memory;
+import 'receipts_test.dart' show MemoryVault;
+
+class _Radio extends FakeRadio {
+  bool pause = false;
+  final held = <(String, Packet)>[];
+  @override
+  Future<void> send(String link, Packet packet) async {
+    if (pause && packet['t'] == 'mesh') {
+      held.add((link, packet));
+      return;
+    }
+    await super.send(link, packet);
+  }
+
+  Future<void> release() async {
+    pause = false;
+    final buffer = held.toList();
+    held.clear();
+    for (final (link, packet) in buffer) {
+      await super.send(link, packet);
+    }
+  }
+}
+
+Future<void> until(bool Function() condition) async {
+  for (var i = 0; i < 200 && !condition(); i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  expect(condition(), isTrue);
+}
+
+Future<void> verify(AppState a, AppState b) async {
+  await a.mesh!.verify(b.identity);
+  await until(
+    () =>
+        a.mesh!.codes[b.identity] != null && b.mesh!.codes[a.identity] != null,
+  );
+  final first = a.mesh!.codes[b.identity]!, second = b.mesh!.codes[a.identity]!;
+  expect(first.safetyCode, second.safetyCode);
+  expect(() => a.mesh!.confirm(b.identity, first, 'wrong'), throwsStateError);
+  a.mesh!.confirm(b.identity, first, second.safetyCode);
+  expect(a.mesh!.verified(b.identity), isFalse);
+  await expectLater(
+    a.mesh!.send(b.identity, {'t': 'chatText'}),
+    throwsStateError,
+  );
+  b.mesh!.confirm(a.identity, second, first.safetyCode);
+  await until(
+    () => a.mesh!.verified(b.identity) && b.mesh!.verified(a.identity),
+  );
+}
+
+Future<void> link(AppState a, AppState b, String id) async {
+  await a.mesh!.join(id);
+  expect(a.mesh!.requests[id]?.id, b.identity);
+  expect(b.mesh!.requests[id]?.id, a.identity);
+  a.mesh!.answer(id, true);
+  expect(a.mesh!.paths.containsKey(b.identity), isFalse);
+  b.mesh!.answer(id, true);
+  await until(
+    () =>
+        a.mesh!.paths.containsKey(b.identity) &&
+        b.mesh!.paths.containsKey(a.identity),
+  );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late AppState a, b, c;
+  late _Radio ra, rb, rc;
+  late Memory history;
+  late MemoryVault vault;
+
+  setUp(() async {
+    ra = _Radio();
+    rb = _Radio();
+    rc = _Radio();
+    ra.peers['ab'] = rb;
+    rb.peers['ab'] = ra;
+    rb.peers['bc'] = rc;
+    rc.peers['bc'] = rb;
+    history = Memory();
+    vault = MemoryVault();
+    Future<AppState> phone(String name, FakeRadio radio) async {
+      SharedPreferences.setMockInitialValues({
+        'profile.name': name,
+        'legal.acceptedTermsVersion': 1,
+      });
+      final app = AppState(
+        await SharedPreferences.getInstance(),
+        transport: radio,
+        mediaVault: name == 'Carol' ? vault : MemoryVault(),
+        history: name == 'Carol' ? history : Memory(),
+      );
+      await app.load();
+      await app.startMesh();
+      return app;
+    }
+
+    a = await phone('Alice', ra);
+    b = await phone('Bob', rb);
+    c = await phone('Carol', rc);
+    await link(a, b, 'ab');
+    await link(b, c, 'bc');
+    await until(
+      () =>
+          a.mesh!.paths[c.identity] != null &&
+          c.mesh!.paths[a.identity] != null,
+    );
+    expect(a.mesh!.paths[c.identity]!.hops, [b.identity, c.identity]);
+    await verify(a, c);
+  });
+
+  tearDown(() async {
+    for (final app in [a, b, c]) {
+      if (app.active) await app.stop();
+      app.dispose();
+    }
+  });
+
+  test(
+    'AppState sends private chat and media through a relay, waits for actual receipts and restores history',
+    () async {
+      final from = a.conversations.single, to = c.conversations.single;
+      expect(a.online(from), isTrue);
+      rc.pause = true;
+      a.send(from, 'hello دنیا');
+      await until(
+        () =>
+            to.messages.isNotEmpty &&
+            from.messages.single.status == MessageStatus.sent,
+      );
+      expect(to.messages.single.text, 'hello دنیا');
+      expect(b.conversations, isEmpty);
+      expect(rb.observed.join(), isNot(contains('hello دنیا')));
+      expect(rb.observed.join(), isNot(contains('chatText')));
+      await rc.release();
+      await until(() => from.messages.single.status == MessageStatus.delivered);
+      c.markRead(to, to.messages.single);
+      await until(
+        () =>
+            from.messages.single.status == MessageStatus.read &&
+            !to.messages.single.reportDue,
+      );
+      final bytes = Uint8List.fromList([
+        255,
+        216,
+        255,
+        ...List.filled(19000, 42),
+        255,
+        217,
+      ]);
+      final photo = Attachment.describe(photoMime, bytes);
+      await a.sendMedia(from, photo, bytes);
+      await until(() => from.messages.last.status == MessageStatus.delivered);
+      expect(vault.files[photo.digest], bytes);
+      expect(to.unread, 1);
+      expect(b.conversations, isEmpty);
+      expect(
+        rb.observed.join(),
+        isNot(contains(base64Encode(bytes.sublist(0, 2048)))),
+      );
+      await c.stop();
+      await until(() => !a.online(from));
+      expect(() => a.send(from, 'offline'), throwsStateError);
+      final restored = AppState(
+        c.preferences,
+        transport: _Radio(),
+        history: history,
+        mediaVault: vault,
+      );
+      await restored.load();
+      expect(restored.conversations.single.mesh, isTrue);
+      expect(
+        restored.conversations.single.messages.last.attachment!.digest,
+        photo.digest,
+      );
+      expect(restored.online(restored.conversations.single), isFalse);
+      restored.dispose();
+      expect(a.mesh!.paths.containsKey(b.identity), isTrue);
+    },
+  );
+
+  test(
+    'group consent gates sending and every actual reader counts for text and voice',
+    () async {
+      await verify(a, b);
+      await verify(b, c);
+      final group = a.createMeshGroup('Trip', {b.identity, c.identity});
+      await until(() => b.meshInvites.isNotEmpty && c.meshInvites.isNotEmpty);
+      expect(() => a.send(group, 'not yet'), throwsStateError);
+      b.answerInvite(b.meshInvites.single, true);
+      expect(a.online(group), isFalse);
+      c.answerInvite(c.meshInvites.single, true);
+      final gb = b.conversations.firstWhere((x) => x.isGroup),
+          gc = c.conversations.firstWhere((x) => x.isGroup);
+      await until(() => a.online(group) && b.online(gb) && c.online(gc));
+      a.send(group, 'group hello');
+      await until(
+        () => group.messages.single.status == MessageStatus.delivered,
+      );
+      expect(group.messages.single.confirmed, {b.identity, c.identity});
+      b.markRead(gb, gb.messages.single);
+      await until(() => group.messages.single.readers.contains(b.identity));
+      expect(group.messages.single.status, MessageStatus.delivered);
+      c.markRead(gc, gc.messages.single);
+      await until(() => group.messages.single.status == MessageStatus.read);
+      final bytes = Uint8List.fromList([
+        0,
+        0,
+        0,
+        20,
+        ...'ftyp'.codeUnits,
+        ...List.filled(12340, 45),
+      ]);
+      await c.sendMedia(
+        gc,
+        Attachment.describe(voiceMime, bytes, seconds: 5),
+        bytes,
+      );
+      await until(() => gc.messages.last.status == MessageStatus.delivered);
+      expect(group.messages.last.sourceId, c.identity);
+      expect(gb.messages.last.attachment!.seconds, 5);
+      a.markRead(group, group.messages.last);
+      b.markRead(gb, gb.messages.last);
+      await until(() => gc.messages.last.status == MessageStatus.read);
+      expect([a.error, b.error, c.error], everyElement(isNull));
+    },
+  );
+
+  test(
+    'mid-file route loss fails immediately, requires new codes, retry does not duplicate',
+    () async {
+      final from = a.conversations.single;
+      rc.pause = true;
+      final bytes = Uint8List.fromList([
+        255,
+        216,
+        255,
+        ...List.filled(15000, 3),
+        255,
+        217,
+      ]);
+      await a.sendMedia(from, Attachment.describe(photoMime, bytes), bytes);
+      await until(() => rc.held.isNotEmpty);
+      rb.lost('bc');
+      rc.lost('bc');
+      await until(() => from.messages.single.status == MessageStatus.failed);
+      expect(vault.files, isEmpty);
+      expect(c.conversations.single.messages, isEmpty);
+      expect(a.mesh!.verified(c.identity), isFalse);
+      rc.held.clear();
+      rc.pause = false;
+      await link(b, c, 'bc');
+      await until(() => a.mesh!.paths.containsKey(c.identity));
+      expect(a.online(from), isFalse);
+      await verify(a, c);
+      expect(c.conversations.single.messages, isEmpty);
+      a.send(from, 'Photo', retry: from.messages.single);
+      await until(() => from.messages.single.status == MessageStatus.delivered);
+      expect(c.conversations.single.messages, hasLength(1));
+      await a.blockUser(a.mesh!.paths[c.identity]!.peer);
+      expect(a.active, isFalse);
+      expect(() => a.send(from, 'blocked'), throwsStateError);
+    },
+  );
+}

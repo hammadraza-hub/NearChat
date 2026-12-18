@@ -16,8 +16,14 @@ import 'offline_test.dart' show Memory, Wire;
 class DropWire extends Wire {
   DropWire(super.id);
   bool rejectNextChunk = false;
+  bool legacy = false;
+  final binaryByLink = <String, bool>{};
   @override
   Future<void> send(String link, Packet data) async {
+    if (legacy && (data['t'] == 'ask' || data['t'] == 'yes')) {
+      data = Map.of(data)..remove('binaryMedia');
+    }
+    if (data['t'] == 'chunk') binaryByLink[link] = data['data'] is Uint8List;
     if (rejectNextChunk && data['t'] == 'chunk') {
       rejectNextChunk = false;
       throw StateError('Test interruption');
@@ -73,7 +79,9 @@ void main() {
         addTearDown(() => dir.delete(recursive: true));
         final prefs = await SharedPreferences.getInstance();
         final book = Memory();
-        final a = Wire('a'), b = DropWire('b'), c = Wire('c');
+        final a = DropWire('a'),
+            b = DropWire('b'),
+            c = DropWire('c')..legacy = true;
         a.endpoints.addAll({'b': b, 'c': c});
         b.endpoints['a'] = a;
         c.endpoints['a'] = a;
@@ -102,7 +110,8 @@ void main() {
         final photo = compressPhoto(
           img.encodePng(img.Image(width: 1120, height: 760)),
         );
-        expect(img.decodeJpg(photo)!.width, 960);
+        expect(img.decodeJpg(photo)!.width, photoEdge);
+        expect(photo.length, lessThanOrEqualTo(photoBudget));
         expect(photo.length, greaterThan(chunkSize));
         final image = Attachment.describe(photoMime, photo);
         await host.sendMedia(host.current!, image, photo);
@@ -113,11 +122,14 @@ void main() {
           await bob.vault.read(bob.current!.messages.single.attachment!),
           photo,
         );
+        expect(a.binaryByLink['b'], true);
+        if (group) expect(a.binaryByLink['c'], false);
         b.rejectNextChunk = true;
         await bob.sendMedia(bob.current!, voice, sound);
         await until(
           () => bob.current!.messages.last.status == MessageStatus.failed,
         );
+        expect(b.binaryByLink['a'], true);
         expect(host.current!.messages.length, 1);
         final retry = bob.current!.messages.last;
         bob.send(bob.current!, retry.text, retry: retry);

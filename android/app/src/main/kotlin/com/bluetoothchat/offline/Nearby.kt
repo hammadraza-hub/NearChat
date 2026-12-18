@@ -1,4 +1,4 @@
-package com.example.nearchat
+package com.bluetoothchat.offline
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Intent
@@ -49,8 +50,13 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
         try {
             when (call.method) {
                 "prepare" -> prepare(call.arguments as String, result)
+                "check" -> prepare(call.arguments as String, result, false)
                 "scan" -> {
                     scan(ParcelUuid.fromString(call.arguments as String))
+                    result.success(null)
+                }
+                "scanFiltered" -> {
+                    scan(ParcelUuid.fromString(call.arguments as String), true)
                     result.success(null)
                 }
                 "stop" -> { stop(); result.success(null) }
@@ -67,7 +73,7 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
                 else -> result.notImplemented()
             }
         } catch (_: SecurityException) {
-            result.error("permission", "Allow Nearby devices in NearChat app permissions.", null)
+            result.error("permission", "Allow Nearby devices in Bluetooth Chat app permissions.", null)
         } catch (_: Exception) {
             result.error("bluetooth", "Bluetooth could not start. Check Bluetooth and try again.", null)
         }
@@ -76,6 +82,7 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
     private fun permissions(mode: String): Array<String> {
         return if (Build.VERSION.SDK_INT >= 31) {
             when (mode) {
+                "mesh" -> arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_SCAN)
                 "host" -> arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
                 "scan" -> arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
                 else -> arrayOf(Manifest.permission.BLUETOOTH_CONNECT)
@@ -95,7 +102,7 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
                 activity.requestPermissions(required, 7318)
             } else {
                 val permission = if (Build.VERSION.SDK_INT >= 31) "Nearby devices" else "Location"
-                result.error("permission", "Allow $permission in NearChat app permissions, then try again.", null)
+                result.error("permission", "Allow $permission in Bluetooth Chat app permissions, then try again.", null)
             }
             return
         }
@@ -103,7 +110,7 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
             result.error("off", "Turn on Bluetooth, then try again.", null)
             return
         }
-        if (mode == "scan" && Build.VERSION.SDK_INT < 31) {
+        if ((mode == "scan" || mode == "mesh") && Build.VERSION.SDK_INT < 31) {
             val lm = activity.getSystemService(LocationManager::class.java)
             val enabled = if (Build.VERSION.SDK_INT >= 28) lm.isLocationEnabled else
                 lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
@@ -125,7 +132,7 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
     }
 
     // Match in software. Some controllers drop 128-bit UUID filters before the app sees them.
-    private fun scan(service: ParcelUuid) {
+    private fun scan(service: ParcelUuid, filtered: Boolean = false) {
         val ble = checkNotNull(adapter.bluetoothLeScanner)
         val seen = mutableSetOf<String>()
         val listener = object : ScanCallback() {
@@ -152,7 +159,8 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
         scanner = ble
         val options = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .setReportDelay(0).build()
-        ble.startScan(null, options, listener)
+        val filters = if (filtered) listOf(ScanFilter.Builder().setServiceUuid(service).build()) else null
+        ble.startScan(filters, options, listener)
     }
 
     // A separate private chat using a secure RFCOMM socket between bonded phones.
@@ -161,7 +169,7 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
         val session = generation
         reads.execute {
             val listener = runCatching {
-                adapter.listenUsingRfcommWithServiceRecord("NearChat", classicId)
+                adapter.listenUsingRfcommWithServiceRecord("Bluetooth Chat", classicId)
             }.getOrNull()
             main.post {
                 if (session != generation || listener == null) {

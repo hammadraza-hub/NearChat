@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import '../domain/chat.dart';
 import 'frames.dart';
 import 'android_nearby.dart';
@@ -28,14 +29,34 @@ abstract interface class Radio {
 }
 
 class BluetoothRadio implements Radio {
+  BluetoothRadio({
+    PeripheralManager Function()? createPeripheralManager,
+    CentralManager Function()? createCentralManager,
+  }) : _createPeripheralManager =
+           createPeripheralManager ?? PeripheralManager.new,
+       _createCentralManager = createCentralManager ?? CentralManager.new;
+
+  final PeripheralManager Function() _createPeripheralManager;
+  final CentralManager Function() _createCentralManager;
   static bool get isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   bool paired = false;
+  bool automatic = false;
+  bool backgroundScan = false;
+
+  /// Enables simultaneous advertising and an outgoing GATT connection.
+  /// The caller must separately approve peers and route packets.
+  bool meshMode = false;
   AndroidNearby? _android;
   void Function(String)? onFailure;
+  void Function()? onScanFinished;
   static final service = UUID.fromString(
     'a4c29c83-7081-459d-8ff9-d21a1ebc5c25',
   );
+  static final meshService = UUID.fromString(
+    '62daf170-8ea5-4371-8e63-10adfb09121b',
+  );
+  UUID get _service => meshMode ? meshService : service;
   static final channel = UUID.fromString(
     'dcbd2874-cbe3-4402-838a-80241fbe4844',
   );
@@ -46,7 +67,9 @@ class BluetoothRadio implements Radio {
   final _subs = <StreamSubscription<dynamic>>[];
   PeripheralManager? _host;
   CentralManager? _client;
-  GATTCharacteristic? _pipe;
+  GATTCharacteristic? _hostPipe;
+  GATTCharacteristic? _clientPipe;
+  final _linkVersions = <String, int>{};
   String? _link;
   Future<void> _out = Future.value();
   int _epoch = 0;
@@ -107,36 +130,57 @@ class BluetoothRadio implements Radio {
       }
     }
 
+    String incomingKey(String key) => meshMode ? 'in:$key' : key;
+    String outgoingKey(String key) => meshMode ? 'out:$key' : key;
+
+    final epoch = _epoch;
     void drop(String key) {
+      if (_epoch != epoch || (key != _link && !_guests.containsKey(key))) {
+        return;
+      }
+      _linkVersions[key] = (_linkVersions[key] ?? 0) + 1;
       _guests.remove(key);
+      if (meshMode && key == _link) {
+        _link = null;
+        _clientPipe = null;
+      }
       _payloads.remove(key);
       _frames.remove(key);
       lost(key);
     }
 
-    final epoch = _epoch;
     void fail(String reason) {
       if (epoch == _epoch) onFailure?.call(reason);
     }
 
+    if (paired && meshMode) {
+      throw StateError('Paired Bluetooth does not support mesh connections.');
+    }
     if (isAndroid) {
-      final android = _android = AndroidNearby();
+      final android = _android = AndroidNearby(
+        onScanFinished: () {
+          if (epoch == _epoch) onScanFinished?.call();
+        },
+      );
       await android.prepare(
         paired
             ? 'paired'
+            : meshMode
+            ? 'mesh'
             : host
             ? 'host'
             : 'scan',
+        requestPermission: !automatic,
       );
       if (paired) {
         await android.paired(host, onPacket, found, lost, fail);
         return;
       }
     }
-    if (host) {
-      final m = _host = PeripheralManager();
+    if (host || meshMode) {
+      final m = _host = _createPeripheralManager();
       await _prepare(m);
-      final pipe = _pipe = GATTCharacteristic.mutable(
+      final pipe = _hostPipe = GATTCharacteristic.mutable(
         uuid: channel,
         properties: [
           GATTCharacteristicProperty.write,
@@ -145,19 +189,33 @@ class BluetoothRadio implements Radio {
         permissions: [GATTCharacteristicPermission.write],
         descriptors: [],
       );
-      await m.removeAllServices();
-      await m.addService(
-        GATTService(
-          uuid: service,
-          isPrimary: true,
-          includedServices: [],
-          characteristics: [pipe],
-        ),
+      final service = GATTService(
+        uuid: _service,
+        isPrimary: true,
+        includedServices: [],
+        characteristics: [pipe],
       );
+      for (var attempt = 0; ; attempt++) {
+        try {
+          await m.removeAllServices();
+          await m.addService(service);
+          break;
+        } on PlatformException catch (e) {
+          final detail = '${e.code} ${e.message}';
+          if (!isAndroid || !detail.contains('IllegalStateException')) rethrow;
+          if (attempt >= 2) {
+            throw StateError(
+              'Could not open Bluetooth chat service. Turn Bluetooth off and on, then try again. If it continues, restart the phone.',
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          if (_epoch != epoch) throw StateError('Bluetooth session stopped.');
+        }
+      }
       _subs.add(
         m.characteristicNotifyStateChanged.listen((e) {
           if (e.characteristic.uuid == channel && !e.state) {
-            drop(e.central.uuid.toString());
+            drop(incomingKey(e.central.uuid.toString()));
           }
         }),
       );
@@ -165,14 +223,15 @@ class BluetoothRadio implements Radio {
         _subs.add(
           m.connectionStateChanged.listen((e) {
             if (e.state == ConnectionState.disconnected) {
-              drop(e.central.uuid.toString());
+              drop(incomingKey(e.central.uuid.toString()));
             }
           }),
         );
       }
       _subs.add(
         m.characteristicWriteRequested.listen((e) async {
-          final key = e.central.uuid.toString();
+          final key = incomingKey(e.central.uuid.toString());
+          final linkVersion = _linkVersions[key] ?? 0;
           try {
             if (e.characteristic.uuid != channel ||
                 e.request.offset != 0 ||
@@ -185,7 +244,9 @@ class BluetoothRadio implements Radio {
             }
             _guests[key] = e.central;
             await m.respondWriteRequest(e.request);
-            if (_host == m) {
+            if (_epoch == epoch &&
+                _host == m &&
+                (_linkVersions[key] ?? 0) == linkVersion) {
               decode(key, e.request.value);
             }
           } catch (_) {
@@ -193,26 +254,36 @@ class BluetoothRadio implements Radio {
           }
         }),
       );
-      await m
-          .startAdvertising(Advertisement(serviceUUIDs: [service]))
-          .timeout(
-            const Duration(seconds: 10),
-            onTimeout: () => throw StateError(
-              'Bluetooth advertising did not start. Try hosting on the other phone.',
-            ),
+      try {
+        await m
+            .startAdvertising(Advertisement(serviceUUIDs: [_service]))
+            .timeout(
+              const Duration(seconds: 10),
+              onTimeout: () => throw StateError(
+                'Bluetooth advertising did not start. Try hosting on the other phone.',
+              ),
+            );
+      } on PlatformException catch (e) {
+        if ('${e.code} ${e.message}'.contains('IllegalStateException')) {
+          throw StateError(
+            'Bluetooth advertising could not start. Turn Bluetooth off and on, then try again. If it continues, restart the phone.',
           );
-    } else {
-      final m = _client = CentralManager();
+        }
+        rethrow;
+      }
+    }
+    if (!host || meshMode) {
+      final m = _client = _createCentralManager();
       await _prepare(m);
       void register(Peripheral peripheral) {
-        if (_epoch != epoch || _link != null) return;
-        final key = peripheral.uuid.toString();
+        if (_epoch != epoch || (!meshMode && _link != null)) return;
+        final key = outgoingKey(peripheral.uuid.toString());
         if (_devices.containsKey(key)) return;
         _devices[key] = peripheral;
         found(
           Peer(
             key,
-            'NearChat • ${key.substring(key.length - 4).toUpperCase()}',
+            'Bluetooth Chat • ${key.substring(key.length - 4).toUpperCase()}',
           ),
         );
       }
@@ -222,7 +293,7 @@ class BluetoothRadio implements Radio {
       }
       _subs.add(
         m.connectionStateChanged.listen((e) {
-          final key = e.peripheral.uuid.toString();
+          final key = outgoingKey(e.peripheral.uuid.toString());
           if (e.state == ConnectionState.disconnected && key == _link) {
             drop(key);
           }
@@ -230,89 +301,156 @@ class BluetoothRadio implements Radio {
       );
       _subs.add(
         m.characteristicNotified.listen((e) {
-          if (e.peripheral.uuid.toString() == _link &&
+          if (outgoingKey(e.peripheral.uuid.toString()) == _link &&
               e.characteristic.uuid == channel) {
             decode(_link!, e.value);
           }
         }),
       );
       if (isAndroid) {
-        await _android!.scan(service.toString(), (address) async {
-          register(
-            await m.getPeripheral(address).timeout(const Duration(seconds: 5)),
-          );
-        }, fail);
+        await _android!.scan(
+          _service.toString(),
+          (address) async {
+            register(
+              await m
+                  .getPeripheral(address)
+                  .timeout(const Duration(seconds: 5)),
+            );
+          },
+          fail,
+          filtered: backgroundScan,
+          mesh: meshMode,
+        );
       } else {
-        await m.startDiscovery(serviceUUIDs: [service]);
+        await m.startDiscovery(serviceUUIDs: [_service]);
       }
     }
-    final manager = _host ?? _client!;
-    _subs.add(
-      manager.stateChanged.listen((e) {
-        if (e.state != BluetoothLowEnergyState.poweredOn) {
-          lost('');
-        }
-      }),
-    );
+    for (final manager in [
+      _host,
+      _client,
+    ].whereType<BluetoothLowEnergyManager>()) {
+      _subs.add(
+        manager.stateChanged.listen((e) {
+          if (e.state != BluetoothLowEnergyState.poweredOn) lost('');
+        }),
+      );
+    }
   }
 
   @override
   Future<void> join(String link) async {
     if (paired) return _android!.connect(link);
-    final m = _client!;
-    final device = _devices[link]!;
-    _link = link;
-    if (isAndroid) {
-      await _android!.stopScan();
-    } else {
-      await m.stopDiscovery();
+    final m = _client;
+    final device = _devices[link];
+    if (m == null || device == null || _link != null) {
+      throw StateError('Bluetooth link is unavailable.');
     }
-    await m.connect(device);
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      try {
-        await m
-            .requestMTU(device, mtu: 247)
-            .timeout(const Duration(seconds: 4));
-      } catch (_) {
-        /* Fall back to the negotiated default. */
+    _link = link;
+    final epoch = _epoch, version = _linkVersions[link];
+    void check() {
+      if (epoch != _epoch || _link != link || _linkVersions[link] != version) {
+        throw StateError('Bluetooth link closed.');
       }
     }
-    final list = await m.discoverGATT(device);
-    final pipe = _pipe = list
-        .firstWhere((s) => s.uuid == service)
-        .characteristics
-        .firstWhere((c) => c.uuid == channel);
-    await m.setCharacteristicNotifyState(device, pipe, state: true);
+
+    try {
+      if (!meshMode && isAndroid) {
+        await _android!.stopScan();
+      } else if (!meshMode) {
+        await m.stopDiscovery();
+      }
+      check();
+      await m.connect(device).timeout(const Duration(seconds: 15));
+      check();
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          await m
+              .requestMTU(device, mtu: 517)
+              .timeout(const Duration(seconds: 4));
+        } catch (_) {
+          /* Fall back to the negotiated default. */
+        }
+      }
+      check();
+      final list = await m
+          .discoverGATT(device)
+          .timeout(const Duration(seconds: 8));
+      check();
+      final pipe = list
+          .firstWhere((s) => s.uuid == _service)
+          .characteristics
+          .firstWhere((c) => c.uuid == channel);
+      await m
+          .setCharacteristicNotifyState(device, pipe, state: true)
+          .timeout(const Duration(seconds: 6));
+      check();
+      _clientPipe = pipe;
+    } catch (_) {
+      if (epoch == _epoch && _link == link && _linkVersions[link] == version) {
+        await leave(link);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> leave(String link) async {
+    if (link != _link) return;
+    final device = _devices[link]!;
+    _link = null;
+    _clientPipe = null;
+    _linkVersions[link] = (_linkVersions[link] ?? 0) + 1;
+    _frames.remove(link);
+    _payloads.remove(link);
+    try {
+      await _client!.disconnect(device).timeout(const Duration(seconds: 4));
+    } catch (_) {}
   }
 
   @override
-  Future<void> send(String link, Packet data) {
+  Future<void> send(String link, Packet data) =>
+      sendWhileLive(link, data, () => true);
+
+  // A relay may lose its upstream path while waiting for the platform's
+  // shared GATT queue. Check again immediately before starting a frame.
+  Future<void> sendWhileLive(String link, Packet data, bool Function() live) {
     final epoch = _epoch;
+    final linkVersion = _linkVersions[link] ?? 0;
     final task = _out.then((_) async {
-      if (epoch != _epoch) throw StateError('Disconnected');
+      if (epoch != _epoch ||
+          (_linkVersions[link] ?? 0) != linkVersion ||
+          !live()) {
+        throw StateError('Disconnected');
+      }
       if (paired) return _android!.send(link, data);
+      final guest = _guests[link];
+      final device = _link == link ? _devices[link] : null;
+      if ((guest == null || _host == null || _hostPipe == null) &&
+          (device == null || _client == null || _clientPipe == null)) {
+        throw StateError('Bluetooth link is unavailable.');
+      }
       if (!_payloads.containsKey(link)) {
         try {
-          final maximum = _host != null
-              ? await _host!.getMaximumNotifyLength(_guests[link]!)
+          final maximum = guest != null
+              ? await _host!.getMaximumNotifyLength(guest)
               : await _client!.getMaximumWriteLength(
-                  _devices[link]!,
+                  device!,
                   type: GATTCharacteristicWriteType.withResponse,
                 );
-          _payloads[link] = maximum.clamp(20, 244);
+          _payloads[link] = maximum.clamp(20, isAndroid ? 512 : 244);
         } catch (_) {
           _payloads[link] = 20;
         }
       }
+      if (!live()) throw StateError('Mesh path closed.');
       for (final part in frames(data, payload: _payloads[link]!)) {
-        if (epoch != _epoch) {
+        if (epoch != _epoch || (_linkVersions[link] ?? 0) != linkVersion) {
           throw StateError('Disconnected');
         }
-        final write = _host != null
-            ? _host!.notifyCharacteristic(_guests[link]!, _pipe!, value: part)
+        final write = guest != null
+            ? _host!.notifyCharacteristic(guest, _hostPipe!, value: part)
             : _client!.writeCharacteristic(
-                _devices[link]!,
-                _pipe!,
+                device!,
+                _clientPipe!,
                 value: part,
                 type: GATTCharacteristicWriteType.withResponse,
               );
@@ -365,6 +503,9 @@ class BluetoothRadio implements Radio {
     _payloads.clear();
     _guests.clear();
     _link = null;
-    _pipe = null;
+    _hostPipe = null;
+    _clientPipe = null;
+    _linkVersions.clear();
+    meshMode = false;
   }
 }

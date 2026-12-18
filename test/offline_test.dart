@@ -50,6 +50,45 @@ class Memory implements History {
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test('host can start a separate group after a private connection', () async {
+    final prefs = await SharedPreferences.getInstance();
+    final a = Wire('a'), b = Wire('b'), c = Wire('c');
+    a.endpoints.addAll({'b': b, 'c': c});
+    b.endpoints['a'] = a;
+    c.endpoints['a'] = a;
+    final host = AppState(prefs, transport: a);
+    final bob = AppState(prefs, transport: b);
+    final charlie = AppState(prefs, transport: c);
+    await host.setName('Ali');
+    await bob.setName('Bilal');
+    await charlie.setName('Sara');
+    await host.start(hosting: true);
+    await bob.start(hosting: false);
+    await bob.join('a');
+    await host.answer('b', true);
+    host.send(host.current!, 'private history');
+    final private = host.current!;
+    host.startGroupFromPrivate();
+    expect(host.current!.isGroup, isTrue);
+    expect(bob.current!.isGroup, isTrue);
+    expect(bob.connectionNotice, contains('started a group'));
+    await charlie.start(hosting: false);
+    await charlie.join('a');
+    expect(host.requests, contains('c'));
+    await host.answer('c', true);
+    expect(host.current!.members.length, 2);
+    expect(charlie.current!.messages, isEmpty);
+    bob.send(bob.current!, 'group message');
+    expect(charlie.current!.messages.single.text, 'group message');
+    expect(private.messages.single.text, 'private history');
+    expect(host.current!.messages.single.text, 'group message');
+    await host.stop();
+    await bob.stop();
+    await charlie.stop();
+    for (final state in [host, bob, charlie]) {
+      state.dispose();
+    }
+  });
   test(
     'phone chat needs approval, transfers split Urdu and emoji, relays and restores',
     () async {

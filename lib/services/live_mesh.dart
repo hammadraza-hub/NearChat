@@ -1,0 +1,470 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/widgets.dart';
+
+import '../domain/chat.dart';
+import 'chat_transport.dart';
+import 'frames.dart';
+import 'mesh_cipher.dart';
+import 'mesh_handshake.dart';
+import 'mesh_relay.dart';
+import 'secure_mesh.dart';
+
+final _id = RegExp(r'^[0-9a-f]{32}$');
+
+class MeshPath {
+  MeshPath(this.peer, this.link, this.hops, this.revision);
+  final Peer peer;
+  final String link, revision;
+  final List<String> hops;
+}
+
+class _Neighbour {
+  _Neighbour(this.peer, this.token);
+  final Peer peer;
+  final String token;
+  bool local = false, remote = false;
+  DateTime lastSeen = DateTime.now();
+  List<MeshPath> routes = [];
+  bool get approved => local && remote;
+}
+
+/// A user-approved BLE graph. Route advertisements contain only public
+/// discovery information. Never use advertised names as proof of identity.
+class LiveMesh {
+  LiveMesh({
+    required this.radio,
+    required this.me,
+    required this.blocked,
+    required this.changed,
+    required this.problem,
+    required this.found,
+    required this.onOffline,
+    required this.onVerified,
+    required this.deliver,
+    required this.onRadioOff,
+  }) {
+    secure = SecureMesh(
+      radio: radio,
+      localId: me.id,
+      acceptPeer: _known,
+      routeFor: (id) {
+        final route = paths[id];
+        if (route == null || !_known(id)) return null;
+        return (route.link, route.revision);
+      },
+      onFound: found,
+      onDirectPacket: _direct,
+      onLost: (link) {
+        if (link.isEmpty) {
+          onRadioOff();
+        } else {
+          _remove(link);
+        }
+      },
+      onSafetyCode: (peer, offer) {
+        codes[peer] = offer;
+        changed();
+      },
+      onExpired: (peer) {
+        codes.remove(peer);
+        problem('Verification expired. Try again.');
+      },
+      onDeliver: _receive,
+      onError: (_) {
+        if (_running) {
+          problem(
+            'A mesh packet could not be processed. Check the link and safety codes.',
+          );
+        }
+      },
+    );
+  }
+
+  final Radio radio;
+  final Peer me;
+  final bool Function(String id) blocked;
+  final VoidCallback changed, onRadioOff;
+  final void Function(Peer peer) found, onVerified;
+  final void Function(String message) problem;
+  final void Function(String id) onOffline;
+  final void Function(String id, Packet packet) deliver;
+  late final SecureMesh secure;
+  final _neighbours = <String, _Neighbour>{};
+  final paths = <String, MeshPath>{};
+  final codes = <String, PendingMeshSession>{};
+  final _verified = <String>{};
+  final _waiting = <String, DateTime>{};
+  final _sendingRoutes = <String>{}, _dirty = <String>{};
+  Timer? _timer, _joinTimeout;
+  bool _running = false;
+  String? outgoing, _nonce;
+  bool get waitingForApproval =>
+      (outgoing != null && !_neighbours.containsKey(outgoing)) ||
+      _neighbours.values.any((n) => n.local && !n.remote);
+  Map<String, Peer> get requests => {
+    for (final e in _neighbours.entries)
+      if (!e.value.local) e.key: e.value.peer,
+  };
+  bool _known(String id) => _running && paths.containsKey(id) && !blocked(id);
+  bool verified(String id) => _known(id) && _verified.contains(id);
+  bool verifying(String id) =>
+      _waiting.containsKey(id) || secure.exchange.waiting(id);
+  bool hasPeer(String id) =>
+      paths.containsKey(id) || _neighbours.values.any((n) => n.peer.id == id);
+
+  Future<void> start() async {
+    _running = true;
+    await secure.start();
+    if (_running) {
+      _timer = Timer.periodic(const Duration(seconds: 12), (_) => _tick());
+    }
+  }
+
+  Future<void> join(String link) async {
+    if (!_running || outgoing != null) return;
+    outgoing = link;
+    final token = _nonce = freshId();
+    changed();
+    try {
+      await secure.join(link);
+      if (!_running || _nonce != token) return;
+      _joinTimeout = Timer(const Duration(seconds: 60), () {
+        if (_nonce == token) {
+          _reject(link);
+          problem('No approval received. Try connecting again.');
+        }
+      });
+      await secure.router.sendDirect(link, {
+        't': 'hello',
+        'who': me.toJson(),
+        'token': token,
+      });
+    } catch (_) {
+      if (_running && _nonce == token) {
+        _remove(link);
+        problem('Could not open this mesh link. Check both phones.');
+      }
+    }
+  }
+
+  void _sendDirect(String link, Packet data) {
+    if (!_running || !secure.router.liveLinks.contains(link)) return;
+    final neighbour = _neighbours[link];
+    unawaited(
+      secure.router.sendDirect(link, data).catchError((Object _) {
+        if (_running && identical(neighbour, _neighbours[link])) _remove(link);
+      }),
+    );
+  }
+
+  Peer? _parse(Object? raw) {
+    if (raw is! Map || raw['id'] is! String || raw['name'] is! String) {
+      return null;
+    }
+    final p = Peer.from(raw);
+    if (!_id.hasMatch(p.id) ||
+        p.id == me.id ||
+        blocked(p.id) ||
+        p.name.trim().isEmpty ||
+        p.name.length > 100 ||
+        p.name.characters.length > 40) {
+      return null;
+    }
+    return p;
+  }
+
+  void _direct(String link, Packet packet) {
+    if (!_running) return;
+    final kind = packet['t'], token = packet['token'];
+    if (token is! String || !_id.hasMatch(token)) return;
+    final existing = _neighbours[link];
+    if (kind == 'bye' &&
+        (existing?.token == token || (link == outgoing && token == _nonce))) {
+      _remove(link);
+      return;
+    }
+    if (kind == 'hello' || kind == 'welcome') {
+      if (existing != null ||
+          (kind == 'hello' && link == outgoing) ||
+          (kind == 'welcome' && (outgoing != link || token != _nonce))) {
+        return;
+      }
+      final peer = _parse(packet['who']);
+      if (peer == null ||
+          _neighbours.length >= 10 ||
+          _neighbours.values.any((n) => n.peer.id == peer.id)) {
+        _sendDirect(link, {'t': 'bye', 'token': token});
+        _remove(link);
+        return;
+      }
+      _neighbours[link] = _Neighbour(peer, token);
+      if (kind == 'hello') {
+        _sendDirect(link, {'t': 'welcome', 'token': token, 'who': me.toJson()});
+      }
+      changed();
+      return;
+    }
+    if (existing == null ||
+        token != existing.token ||
+        blocked(existing.peer.id)) {
+      return;
+    }
+    if (kind == 'permit' && !existing.remote) {
+      existing.remote = true;
+      _approved(link, existing);
+    } else if (kind == 'routes' && existing.approved) {
+      _learn(link, existing, packet['routes']);
+    }
+  }
+
+  void answer(String link, bool allow) {
+    final n = _neighbours[link];
+    if (n == null || n.local) return;
+    if (!allow || blocked(n.peer.id)) {
+      _reject(link);
+      return;
+    }
+    n.local = true;
+    _sendDirect(link, {'t': 'permit', 'token': n.token});
+    _approved(link, n);
+  }
+
+  void _approved(String link, _Neighbour n) {
+    if (n.approved) {
+      if (outgoing == link) _joinTimeout?.cancel();
+      secure.approveLink(link);
+      n.lastSeen = DateTime.now();
+      _rebuild();
+    }
+    changed();
+  }
+
+  void _reject(String link) {
+    final token = _neighbours[link]?.token ?? _nonce;
+    _sendDirect(link, {'t': 'bye', 'token': token});
+    _remove(link);
+  }
+
+  void _remove(String link) {
+    if (!_running) return;
+    if (outgoing == link) {
+      _joinTimeout?.cancel();
+      outgoing = _nonce = null;
+      if (radio case final BluetoothRadio transport) {
+        unawaited(transport.leave(link));
+      }
+    }
+    if (_neighbours.remove(link) != null) {
+      secure.router.revokeLink(link);
+      _rebuild();
+    }
+    changed();
+  }
+
+  void _learn(String link, _Neighbour n, Object? rows) {
+    if (rows is! List || rows.length > 10) return;
+    final routes = <MeshPath>[];
+    for (final row in rows) {
+      if (row is! Map) continue;
+      final peer = _parse(row['peer']),
+          path = row['path'],
+          revision = row['revision'];
+      if (peer == null ||
+          path is! List ||
+          path.isEmpty ||
+          path.length > MeshRelay.maxHops ||
+          path.last != peer.id ||
+          path.contains(me.id) ||
+          path.contains(n.peer.id) ||
+          path.toSet().length != path.length ||
+          revision is! String ||
+          !_id.hasMatch(revision) ||
+          path.any((v) => v is! String || !_id.hasMatch(v) || blocked(v))) {
+        continue;
+      }
+      final tag = sha256
+          .convert(utf8.encode(n.token + revision))
+          .toString()
+          .substring(0, 32);
+      routes.add(
+        MeshPath(peer, link, [n.peer.id, ...path.cast<String>()], tag),
+      );
+    }
+    n.lastSeen = DateTime.now();
+    n.routes = routes;
+    _rebuild();
+  }
+
+  void _rebuild() {
+    final next = <String, MeshPath>{};
+    for (final e in _neighbours.entries) {
+      final n = e.value;
+      if (!n.approved) continue;
+      next[n.peer.id] = MeshPath(n.peer, e.key, [n.peer.id], n.token);
+    }
+    for (final n in _neighbours.values.where((n) => n.approved)) {
+      for (final route in n.routes) {
+        final old = next[route.peer.id];
+        if ((old == null && next.length < 10) ||
+            (old != null && old.hops.length > route.hops.length)) {
+          next[route.peer.id] = route;
+        }
+      }
+    }
+    bool same(String id) =>
+        next[id]?.link == paths[id]?.link &&
+        next[id]?.revision == paths[id]?.revision &&
+        next[id]?.peer.name == paths[id]?.peer.name;
+    if (next.length == paths.length && next.keys.every(same)) return;
+    for (final id in paths.keys.where((id) => !same(id)).toList()) {
+      _forget(id);
+    }
+    paths
+      ..clear()
+      ..addAll(next);
+    _publish();
+    changed();
+  }
+
+  void _publish() {
+    for (final link in secure.router.approvedLinks) {
+      if (!_sendingRoutes.add(link)) {
+        _dirty.add(link);
+        continue;
+      }
+      unawaited(_advertise(link));
+    }
+  }
+
+  Future<void> _advertise(String link) async {
+    try {
+      do {
+        _dirty.remove(link);
+        final n = _neighbours[link];
+        if (!_running || n == null || !n.approved) return;
+        final routes = [
+          for (final route in paths.values)
+            if (route.hops.length <= MeshRelay.maxHops &&
+                !route.hops.contains(n.peer.id))
+              {
+                'peer': route.peer.toJson(),
+                'path': route.hops,
+                'revision': route.revision,
+              },
+        ];
+        await secure.router.sendDirect(link, {
+          't': 'routes',
+          'token': n.token,
+          'routes': routes,
+        });
+      } while (_dirty.contains(link));
+    } catch (_) {
+      _remove(link);
+    } finally {
+      _sendingRoutes.remove(link);
+    }
+  }
+
+  void _tick() {
+    final now = DateTime.now();
+    for (final e in _neighbours.entries.toList()) {
+      if (now.difference(e.value.lastSeen).inSeconds > 60) _reject(e.key);
+    }
+    _publish();
+    for (final e in _waiting.entries.toList()) {
+      if (now.difference(e.value).inMinutes >= 2) {
+        _forget(e.key);
+        problem('Verification timed out. Request a new safety code.');
+      } else {
+        _signal(e.key, 'ready');
+      }
+    }
+  }
+
+  Future<void> verify(String peer) async {
+    if (!_known(peer) || verified(peer) || verifying(peer)) return;
+    try {
+      final request = secure.initiate(peer);
+      changed();
+      await request;
+    } catch (_) {
+      if (_running) problem('Could not start verification. Try again.');
+    }
+  }
+
+  MeshCipher confirm(String peer, PendingMeshSession pending, String code) {
+    if (!_known(peer) || !identical(codes[peer], pending)) {
+      throw StateError('This safety code has expired.');
+    }
+    final cipher = secure.confirm(peer, code);
+    codes.remove(peer);
+    _waiting[peer] = DateTime.now();
+    _signal(peer, 'ready');
+    changed();
+    return cipher;
+  }
+
+  void _signal(String peer, String kind) {
+    unawaited(
+      secure.send(peer, {'t': kind}).catchError((Object _) {
+        if (_known(peer)) problem('Unable to confirm this mesh connection.');
+      }),
+    );
+  }
+
+  void _receive(String peer, Packet packet) {
+    if (!_known(peer)) return;
+    final kind = packet['t'];
+    if (kind == 'ready' || kind == 'readyAck') {
+      if (!_waiting.containsKey(peer) && !verified(peer)) return;
+      if (kind == 'ready') _signal(peer, 'readyAck');
+      _waiting.remove(peer);
+      if (_verified.add(peer)) {
+        onVerified(paths[peer]!.peer);
+        changed();
+      }
+    } else if (verified(peer)) {
+      deliver(peer, packet);
+    }
+  }
+
+  Future<void> send(String peer, Packet packet) async {
+    if (!verified(peer)) throw StateError('Verify the recipient first.');
+    await secure.send(peer, packet);
+  }
+
+  void _forget(String id) {
+    codes.remove(id);
+    _waiting.remove(id);
+    _verified.remove(id);
+    secure.exchange.forget(id);
+    onOffline(id);
+  }
+
+  Future<void> stop() async {
+    _running = false;
+    _timer?.cancel();
+    _joinTimeout?.cancel();
+    final links = secure.router.liveLinks;
+    final leaves = [
+      for (final e in _neighbours.entries)
+        if (links.contains(e.key))
+          secure.router
+              .sendDirect(e.key, {'t': 'bye', 'token': e.value.token})
+              .catchError((Object _) {}),
+    ];
+    secure.exchange.clear();
+    secure.router.network.clear();
+    codes.clear();
+    paths.clear();
+    _verified.clear();
+    _waiting.clear();
+    await Future.wait(
+      leaves,
+    ).timeout(const Duration(seconds: 1), onTimeout: () => []);
+    await secure.stop();
+  }
+}

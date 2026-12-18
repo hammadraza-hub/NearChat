@@ -1,8 +1,14 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../config/legal_links.dart';
 import '../domain/chat.dart';
 import 'media_widgets.dart';
 import 'message_ticks.dart';
+import 'discovery_radar.dart';
+import 'mesh_panel.dart';
 import 'splash.dart';
+import 'terms_screen.dart';
+import 'safety_screens.dart';
 import '../services/chat_transport.dart';
 import '../state/app_state.dart';
 
@@ -116,7 +122,7 @@ class _EntryScreenState extends State<EntryScreen> {
                     const Center(child: NearChatMark(size: 76, onBlue: false)),
                     const SizedBox(height: 24),
                     Text(
-                      'NearChat',
+                      'Bluetooth Chat',
                       textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.displaySmall?.copyWith(
                         fontWeight: FontWeight.bold,
@@ -190,7 +196,7 @@ class BluetoothSetupScreen extends StatelessWidget {
             icon: Icons.bluetooth_rounded,
             title: 'Chat over Bluetooth',
             description:
-                'Keep both phones nearby with Bluetooth on and NearChat open.',
+                'Keep both phones nearby with Bluetooth on and Bluetooth Chat open.',
           ),
           const Card(
             child: Column(
@@ -198,7 +204,7 @@ class BluetoothSetupScreen extends StatelessWidget {
                 ListTile(
                   leading: Icon(Icons.bluetooth_searching),
                   title: Text('Nearby discovery'),
-                  subtitle: Text('Find phones running NearChat.'),
+                  subtitle: Text('Find phones running Bluetooth Chat.'),
                 ),
                 ListTile(
                   leading: Icon(Icons.verified_user_outlined),
@@ -268,6 +274,15 @@ class _HomeScreenState extends State<HomeScreen> {
   AppState get s => widget.state;
   int page = 0;
   String search = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) s.beginAutoReconnect();
+    });
+  }
+
   void open(Conversation c) {
     Navigator.push(
       context,
@@ -299,7 +314,7 @@ class _HomeScreenState extends State<HomeScreen> {
         .toList();
     return Scaffold(
       appBar: AppBar(
-        title: Text(['NearChat', 'Nearby', 'Settings'][page]),
+        title: Text(['Bluetooth Chat', 'Nearby', 'Settings'][page]),
         actions: [
           if (page == 0)
             IconButton(
@@ -324,6 +339,17 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Column(
           children: [
             if (s.demo) const DemoNotice(),
+            if (s.connectionNotice != null)
+              ListTile(
+                leading: const Icon(Icons.bluetooth_connected),
+                title: Text(s.connectionNotice!),
+                onTap: s.current == null ? null : () => open(s.current!),
+                trailing: IconButton(
+                  tooltip: 'Dismiss',
+                  icon: const Icon(Icons.close),
+                  onPressed: s.dismissConnectionNotice,
+                ),
+              ),
             if (s.error != null)
               ListTile(
                 leading: const Icon(Icons.info_outline),
@@ -338,6 +364,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: ListTile(
                   title: Text('${s.requests.values.first.name} wants to join'),
                   subtitle: Text(s.groupName ?? 'Private chat'),
+                  onTap: () => showUserSafetyActions(
+                    context,
+                    s,
+                    s.requests.values.first,
+                  ),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -366,7 +397,14 @@ class _HomeScreenState extends State<HomeScreen> {
                       Card(
                         child: ListTile(
                           leading: const Icon(Icons.bluetooth_connected),
-                          title: Text(s.current?.title ?? 'Bluetooth active'),
+                          title: Text(
+                            s.mesh != null
+                                ? 'Mesh chat'
+                                : s.current?.title ?? 'Bluetooth active',
+                          ),
+                          subtitle: s.meshAttention
+                              ? const Text('Review requests and safety codes')
+                              : null,
                           trailing: const Icon(Icons.chevron_right),
                           onTap: () => setState(() => page = 1),
                         ),
@@ -403,7 +441,11 @@ class _HomeScreenState extends State<HomeScreen> {
                           vertical: 4,
                         ),
                         leading: CircleAvatar(
-                          child: c.isGroup
+                          child: c.mesh
+                              ? Icon(
+                                  c.isGroup ? Icons.groups : Icons.lock_outline,
+                                )
+                              : c.isGroup
                               ? const Icon(Icons.group)
                               : Text(c.title.characters.first.toUpperCase()),
                         ),
@@ -440,7 +482,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             if (c.unread > 0)
                               Badge(label: Text('${c.unread}'))
-                            else if (s.current == c)
+                            else if (!c.demo && s.online(c))
                               const Icon(Icons.bluetooth_connected, size: 16),
                           ],
                         ),
@@ -470,7 +512,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           NavigationDestination(
             icon: Badge(
-              isLabelVisible: s.requests.isNotEmpty,
+              isLabelVisible: s.requests.isNotEmpty || s.meshAttention,
               child: const Icon(Icons.radar),
             ),
             label: 'Nearby',
@@ -510,7 +552,7 @@ class NearbyScreen extends StatelessWidget {
               ),
               const SizedBox(height: 12),
               const Text(
-                'For two Android phones. Pair them in Bluetooth settings first. Then open Paired phones in NearChat on both devices.',
+                'For two Android phones. Pair them in Bluetooth settings first. Then open Paired phones in Bluetooth Chat on both devices.',
               ),
               const SizedBox(height: 16),
               FilledButton.icon(
@@ -542,28 +584,38 @@ class NearbyScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = state;
+    if (s.mesh != null) return MeshPanel(state: s, open: open);
     final colors = Theme.of(context).colorScheme;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
         const SizedBox(height: 12),
-        Icon(
-          s.current != null ? Icons.bluetooth_connected : Icons.radar,
-          size: 80,
-          color: colors.primary,
-        ),
+        if (s.showingDiscovery)
+          DiscoveryRadar(count: s.nearby.length, scanning: s.scanning)
+        else
+          Icon(
+            s.current != null ? Icons.bluetooth_connected : Icons.radar,
+            size: 80,
+            color: colors.primary,
+          ),
         const SizedBox(height: 16),
         Text(
           s.demo
               ? 'People around you'
               : s.current != null
               ? 'Connected'
+              : s.reconnecting
+              ? 'Reconnecting'
               : s.host && s.active
               ? (s.paired
                     ? 'Waiting for paired phone'
                     : s.groupName ?? 'Broadcasting chat')
               : s.joining != null
               ? 'Waiting for approval'
+              : s.showingDiscovery && s.nearby.isNotEmpty
+              ? (s.nearby.length == 1
+                    ? '1 chat found'
+                    : '${s.nearby.length} chats found')
               : s.active
               ? (s.paired ? 'Paired devices' : 'Looking for chats')
               : 'Chat nearby',
@@ -574,15 +626,25 @@ class NearbyScreen extends StatelessWidget {
         Text(
           s.demo
               ? 'Choose a sample contact to try the chat.'
+              : s.reconnecting
+              ? 'Looking for your saved phone. Keep Bluetooth on.'
               : s.active
               ? (s.host
                     ? s.paired
                           ? 'On the other phone, tap Paired phones, then Choose paired phone. Accept the request here.'
+                          : s.current != null && s.groupName == null
+                          ? 'Private chat is connected. Start a group to add more people.'
+                          : s.full
+                          ? 'This group is full.'
                           : 'Keep this screen open. On the other phone tap Find a chat, then Join. Accept the request here.'
                     : s.joining != null
                     ? 'Stay close to the host.'
                     : s.paired
                     ? 'Choose the Android phone running Start paired chat. This list includes saved devices that may be offline.'
+                    : s.nearby.isNotEmpty
+                    ? (s.scanning
+                          ? 'Tap Join or keep looking for more chats.'
+                          : 'Scan complete. Tap Join to request a chat.')
                     : 'Keep both screens on. On the other phone, tap Start a chat.')
               : 'On one phone tap Start a chat. On the other tap Find a chat.',
           textAlign: TextAlign.center,
@@ -626,6 +688,11 @@ class NearbyScreen extends StatelessWidget {
             icon: const Icon(Icons.bluetooth_searching),
             label: const Text('Find a chat'),
           ),
+          OutlinedButton.icon(
+            onPressed: s.startMesh,
+            icon: const Icon(Icons.hub_outlined),
+            label: const Text('Mesh chat'),
+          ),
           if (s.supportsPaired)
             OutlinedButton.icon(
               onPressed: () => showPaired(context),
@@ -639,10 +706,30 @@ class NearbyScreen extends StatelessWidget {
           ),
           const SizedBox(height: 20),
           const Text(
-            'Only connect with people you know. These chats do not use end-to-end encryption.',
+            'Direct chats are not end-to-end encrypted. For verified multi-hop messaging, choose Mesh chat on every phone.',
             textAlign: TextAlign.center,
           ),
         ] else if (s.active) ...[
+          if (s.host && !s.paired && s.current != null && s.groupName == null)
+            OutlinedButton.icon(
+              icon: const Icon(Icons.group_add_outlined),
+              label: const Text('Start a group to add people'),
+              onPressed: () async {
+                if (await confirm(
+                      context,
+                      'Start a group?',
+                      'Your current contact will join a new group. Your private chat history stays separate. Other people can then request to join.',
+                      'Start group',
+                    ) &&
+                    context.mounted) {
+                  try {
+                    s.startGroupFromPrivate();
+                  } catch (error) {
+                    if (context.mounted) showError(context, error);
+                  }
+                }
+              },
+            ),
           if (s.current != null)
             Card(
               child: ListTile(
@@ -654,11 +741,6 @@ class NearbyScreen extends StatelessWidget {
               ),
             ),
           if (!s.host && s.joining == null && s.current == null) ...[
-            if (s.nearby.isEmpty && !s.paired) ...[
-              const LinearProgressIndicator(),
-              const SizedBox(height: 12),
-              const Text('Scanning for NearChat…', textAlign: TextAlign.center),
-            ],
             if (s.paired && s.nearby.isEmpty)
               const Text(
                 'No paired phones. Pair the two phones in Bluetooth settings, then refresh.',
@@ -773,7 +855,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> details() async {
-    final result = await showModalBottomSheet<String>(
+    final result = await showModalBottomSheet<Object>(
       context: context,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
@@ -790,11 +872,16 @@ class _ChatScreenState extends State<ChatScreen> {
               ListTile(
                 leading: const Icon(Icons.person_outline),
                 title: Text(p.name),
+                subtitle: Text(
+                  s.isBlocked(p.id) ? 'Blocked' : 'Tap for options',
+                ),
+                trailing: const Icon(Icons.more_vert),
+                onTap: () => Navigator.pop(ctx, p),
               ),
-            if (s.current == c)
+            if (s.current == c || (c.mesh && s.mesh != null))
               OutlinedButton(
                 onPressed: () => Navigator.pop(ctx, 'stop'),
-                child: const Text('Disconnect'),
+                child: Text(c.mesh ? 'Disconnect mesh' : 'Disconnect'),
               )
             else
               TextButton(
@@ -806,6 +893,10 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
     );
     if (!mounted) {
+      return;
+    }
+    if (result is Peer) {
+      await showUserSafetyActions(context, s, result);
       return;
     }
     if (result == 'stop') {
@@ -830,7 +921,9 @@ class _ChatScreenState extends State<ChatScreen> {
     listenable: s,
     builder: (context, _) {
       final colors = Theme.of(context).colorScheme;
-      final online = c.demo || s.current == c;
+      final blocked = c.members.any((peer) => s.isBlocked(peer.id));
+      final online = !blocked && s.online(c);
+      final receiving = s.receivingFor(c);
       return Scaffold(
         appBar: AppBar(
           title: Column(
@@ -838,11 +931,17 @@ class _ChatScreenState extends State<ChatScreen> {
             children: [
               Text(c.title, overflow: TextOverflow.ellipsis),
               Text(
-                c.demo
+                blocked
+                    ? 'User blocked'
+                    : c.demo
                     ? 'Local preview · Not connected'
+                    : c.mesh
+                    ? (online ? 'Verified mesh · Encrypted' : 'Mesh · Offline')
                     : online
                     ? 'Connected via Bluetooth'
                     : 'Disconnected',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w400,
@@ -863,6 +962,21 @@ class _ChatScreenState extends State<ChatScreen> {
           child: Column(
             children: [
               if (c.demo) const DemoNotice(chat: true),
+              if (s.error != null)
+                ListTile(
+                  leading: const Icon(Icons.info_outline),
+                  title: Text(s.error!),
+                  trailing: IconButton(
+                    tooltip: 'Dismiss',
+                    icon: const Icon(Icons.close),
+                    onPressed: s.dismiss,
+                  ),
+                ),
+              if (s.meshAttention)
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Review mesh requests in Nearby'),
+                ),
               if (s.requests.isNotEmpty)
                 TextButton(
                   onPressed: () => Navigator.pop(context),
@@ -988,22 +1102,28 @@ class _ChatScreenState extends State<ChatScreen> {
                         },
                       ),
               ),
-              if (s.receiving != null)
+              if (receiving != null)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: Column(
                     children: [
                       Text(
-                        'Receiving file · ${(s.receiving! * 100).floor()}%',
+                        'Receiving file · ${(receiving * 100).floor()}%',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
-                      LinearProgressIndicator(value: s.receiving),
+                      LinearProgressIndicator(value: receiving),
                     ],
                   ),
                 ),
               if (!online)
                 ListTile(
-                  title: const Text('Reconnect from Nearby to send messages.'),
+                  title: Text(
+                    blocked
+                        ? 'Unblock the user to send messages.'
+                        : c.mesh
+                        ? 'Open Mesh chat in Nearby and verify all participants.'
+                        : 'Reconnect from Nearby to send messages.',
+                  ),
                   trailing: TextButton(
                     onPressed: () => Navigator.pop(context),
                     child: const Text('Back'),
@@ -1141,6 +1261,29 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key, required this.state});
   final AppState state;
+
+  Future<void> openLegalDocument(BuildContext context, String url) async {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('This link is not available yet.')),
+      );
+      return;
+    }
+    try {
+      if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    } catch (_) {
+      // Show the same helpful message when no browser is available.
+    }
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not open this link. Please try again.'),
+        ),
+      );
+    }
+  }
+
   Future<void> edit(BuildContext context) async {
     var avatar = state.avatar;
     var name = state.name;
@@ -1210,6 +1353,23 @@ class SettingsScreen extends StatelessWidget {
         secondary: const Icon(Icons.dark_mode_outlined),
         onChanged: state.setDarkMode,
       ),
+      SwitchListTile(
+        title: const Text('Auto-connect'),
+        subtitle: Text(
+          state.reconnectTarget == null
+              ? 'Connect and approve a private chat once to set up.'
+              : 'Reconnect to ${state.reconnectTarget!.peer.name} when nearby.',
+        ),
+        value: state.autoReconnectEnabled,
+        secondary: const Icon(Icons.bluetooth_connected),
+        onChanged: (value) async {
+          try {
+            await state.setAutoReconnect(value);
+          } catch (_) {
+            if (context.mounted) showError(context, 'Could not save setting.');
+          }
+        },
+      ),
       ListTile(
         leading: const Icon(Icons.bluetooth),
         title: const Text('Bluetooth setup'),
@@ -1246,11 +1406,38 @@ class SettingsScreen extends StatelessWidget {
       ),
       const Divider(),
       ListTile(
-        title: const Text('NearChat 0.6.0'),
+        leading: const Icon(Icons.block),
+        title: const Text('Blocked users'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => BlockedUsersScreen(state: state),
+          ),
+        ),
+      ),
+      ListTile(
+        leading: const Icon(Icons.privacy_tip_outlined),
+        title: const Text('Privacy Policy'),
+        trailing: const Icon(Icons.open_in_new),
+        onTap: () => openLegalDocument(context, privacyPolicyUrl),
+      ),
+      ListTile(
+        leading: const Icon(Icons.description_outlined),
+        title: const Text('Terms & Conditions'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute<void>(builder: (_) => const TermsScreen()),
+        ),
+      ),
+      const Divider(),
+      ListTile(
+        title: const Text('Bluetooth Chat 1.0.0'),
         subtitle: Text(
           state.demo
               ? 'This preview stores sample chats in this browser.'
-              : 'Chats stay on this phone. Firebase records only the local file path under an anonymous ID. There is no cloud backup.',
+              : 'Chats stay on this phone. There is no cloud chat backup.',
         ),
       ),
     ],

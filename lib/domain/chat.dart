@@ -82,7 +82,10 @@ class ChatMessage {
           isMine: m['mine'],
           author: m['author'],
           sentAt: DateTime.fromMillisecondsSinceEpoch(m['time']),
-          status: m['state'] == 'pending' || m['state'] == 'sent'
+          status:
+              m['state'] == 'pending' ||
+                  m['state'] == 'sent' ||
+                  m['state'] == 'receivedByHost'
               ? MessageStatus.failed
               : MessageStatus.values.byName(m['state']),
         )
@@ -99,11 +102,12 @@ class Conversation {
     required this.members,
     this.isGroup = false,
     this.demo = false,
+    this.mesh = false,
   });
   final String id;
   String title;
   final List<Peer> members;
-  final bool isGroup, demo;
+  final bool isGroup, demo, mesh;
   int unread = 0;
   final List<ChatMessage> messages = [];
   Map<String, dynamic> toJson() => {
@@ -112,6 +116,7 @@ class Conversation {
     'members': members,
     'group': isGroup,
     'demo': demo,
+    if (mesh) 'mesh': true,
     'unread': unread,
     'messages': messages,
   };
@@ -122,6 +127,7 @@ class Conversation {
           members: [for (final p in m['members']) Peer.from(p)],
           isGroup: m['group'],
           demo: m['demo'],
+          mesh: m['mesh'] == true,
         )
         ..unread = m['unread']
         ..messages.addAll([

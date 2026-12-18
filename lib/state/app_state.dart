@@ -11,9 +11,16 @@ import '../domain/chat.dart';
 import '../services/chat_transport.dart';
 import '../services/frames.dart';
 import '../services/local_history.dart';
+import '../services/reconnect_target.dart';
+import '../services/connection_notifications.dart';
+import '../services/live_mesh.dart';
+import '../services/mesh_chat_messages.dart';
+import '../services/mesh_media_transfers.dart';
 
 part 'attachments.dart';
 part 'receipts.dart';
+part 'reconnect.dart';
+part 'mesh_chats.dart';
 
 class AppState extends ChangeNotifier {
   AppState(
@@ -29,11 +36,93 @@ class AppState extends ChangeNotifier {
        identity = preferences.getString('identity') ?? freshId();
   final SharedPreferences preferences;
   final History? history;
+  LiveMesh? _mesh;
+  LiveMesh? get mesh => _mesh;
+  late MeshChatMessages _meshText;
+  late MeshMediaTransfers _meshMedia;
+  final _invites = <String, Conversation>{};
+  final _joined = <String, Set<String>>{};
+  final _savingMedia = <String>{};
+  final _windows = <(String, String, int), Completer<bool>>{};
+  static const _blockedKey = 'safety.blockedUsers.v1';
+  Future<void> _blockedUpdates = Future.value();
+
+  Map<String, String> get blockedUsers {
+    final raw = preferences.getString(_blockedKey);
+    if (raw == null) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      return {
+        for (final entry in decoded.entries)
+          if (entry.key is String && entry.value is String)
+            entry.key as String: entry.value as String,
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  bool isBlocked(String id) => blockedUsers.containsKey(id);
+
+  Future<void> _updateBlocked(Peer peer, bool blocked) {
+    final change = _blockedUpdates.then((_) async {
+      final users = blockedUsers;
+      if (blocked) {
+        users[peer.id] = peer.name;
+      } else {
+        users.remove(peer.id);
+      }
+      if (!await preferences.setString(_blockedKey, jsonEncode(users))) {
+        throw StateError('Could not save blocked users.');
+      }
+      if (blocked && (_mesh?.hasPeer(peer.id) ?? false)) {
+        await stop('Mesh disconnected after blocking a user.');
+        return;
+      }
+      if (blocked && _autoAttempt && reconnectTarget?.peer.id == peer.id) {
+        await stop('Disconnected after blocking a user.');
+        return;
+      }
+      if (blocked &&
+          active &&
+          (connected.values.any((p) => p.id == peer.id) ||
+              (current?.members.any((p) => p.id == peer.id) ?? false))) {
+        await stop('Disconnected after blocking a user.');
+      } else {
+        if (blocked) {
+          for (final entry in requests.entries.toList()) {
+            if (entry.value.id == peer.id) {
+              requests.remove(entry.key);
+              _write(entry.key, {'t': 'no'});
+            }
+          }
+        }
+        _refresh();
+      }
+    });
+    _blockedUpdates = change.catchError((Object _) {});
+    return change;
+  }
+
+  Future<void> blockUser(Peer peer) => _updateBlocked(peer, true);
+  Future<void> unblockUser(Peer peer) => _updateBlocked(peer, false);
   final MediaVault vault;
   final _incoming = <String, IncomingMedia>{};
   final _timeouts = <String, Timer>{};
   final _queues = <String, Future<void>>{};
   final _links = <String, int>{};
+  // Capabilities belong to one connection, including individual group members.
+  final _binaryMedia = <String>{};
+
+  void _negotiateMedia(String link, Packet data) {
+    if (data['binaryMedia'] == 1) {
+      _binaryMedia.add(link);
+    } else {
+      _binaryMedia.remove(link);
+    }
+  }
+
   int _generation = 0;
   bool _disposed = false;
   final Radio radio;
@@ -41,6 +130,7 @@ class AppState extends ChangeNotifier {
   final String identity;
   int avatar;
   bool darkMode;
+  void notifyTermsAccepted() => notifyListeners();
   bool get demo => !BluetoothRadio.supported && radio is BluetoothRadio;
   final List<Conversation> _conversations = [];
   List<Conversation> get conversations => List.unmodifiable(_conversations);
@@ -48,6 +138,30 @@ class AppState extends ChangeNotifier {
       requests = <String, Peer>{},
       connected = <String, Peer>{};
   bool paired = false;
+  ReconnectTarget? get reconnectTarget => ReconnectTarget.decode(
+    preferences.getString('bluetooth.reconnectTarget'),
+  );
+  bool get autoReconnectEnabled =>
+      preferences.getBool('bluetooth.autoReconnect') ?? true;
+  String? connectionNotice;
+  void dismissConnectionNotice() {
+    connectionNotice = null;
+    _refresh();
+  }
+
+  bool _autoStarted = false, _autoAttempt = false, _autoConnecting = false;
+  bool get reconnecting => _autoAttempt && current == null;
+  Timer? _reconnectTimer;
+  int _reconnectEpoch = 0, _reconnectFailures = 0;
+  String? _autoClientNonce, _autoHostNonce;
+  final _reconnectCapabilities = <String>{};
+  final _reconnectOffers = <String, String>{};
+  final _reconnectProofs = <String, String>{};
+  final _reconnectChallenges = <String, (String, String)>{};
+  bool _scanFinished = false;
+  bool get showingDiscovery =>
+      active && !host && !paired && joining == null && current == null;
+  bool get scanning => showingDiscovery && !_scanFinished;
   bool get supportsPaired =>
       BluetoothRadio.isAndroid && radio is BluetoothRadio;
 
@@ -97,10 +211,21 @@ class AppState extends ChangeNotifier {
     }
     final json = snapshot;
     final op = _saving.then((_) => store.write(json));
-    _saving = op.catchError((Object _) {
-      error = 'Could not save history. Check device storage.';
-      notifyListeners();
-    });
+    _saving = op.then<void>(
+      (_) {
+        if (!_disposed &&
+            error == 'Could not save history. Check device storage.') {
+          error = null;
+          _refresh();
+        }
+      },
+      onError: (Object _) {
+        if (!_disposed) {
+          error = 'Could not save history. Check device storage.';
+          _refresh();
+        }
+      },
+    );
     return op;
   }
 
@@ -132,6 +257,7 @@ class AppState extends ChangeNotifier {
     List<Peer> peers, {
     bool group = false,
     bool sample = false,
+    bool mesh = false,
   }) {
     var chat = _conversations.where((c) => c.id == id).firstOrNull;
     if (chat == null) {
@@ -141,9 +267,13 @@ class AppState extends ChangeNotifier {
         members: [...peers],
         isGroup: group,
         demo: sample,
+        mesh: mesh,
       );
       _conversations.insert(0, chat);
     } else {
+      if (chat.mesh != mesh || chat.isGroup != group) {
+        throw StateError('Conversation type does not match.');
+      }
       chat.title = title;
       chat.members
         ..clear()
@@ -209,7 +339,7 @@ class AppState extends ChangeNotifier {
   }
 
   void forget(Conversation c) {
-    if (current == c) {
+    if (current == c || (c.mesh && _mesh != null)) {
       throw StateError('Disconnect first.');
     }
     _conversations.remove(c);
@@ -241,15 +371,27 @@ class AppState extends ChangeNotifier {
       return;
     }
     host = hosting;
+    _scanFinished = false;
     paired = usePaired && supportsPaired && group == null;
     String? startupFailure;
     final transport = radio;
     if (transport is BluetoothRadio) {
       transport.paired = paired;
+      transport.automatic = _autoAttempt;
+      transport.backgroundScan =
+          _autoAttempt &&
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
+      transport.onScanFinished = () {
+        _scanFinished = true;
+        _refresh();
+        if (_autoAttempt && current == null) {
+          unawaited(stop('Waiting for the saved phone.', true));
+        }
+      };
       transport.onFailure = (reason) {
         if (_disposed) return;
         if (active) {
-          unawaited(stop(reason));
+          unawaited(stop(reason, _shouldRetryReconnect));
         } else {
           startupFailure = reason;
         }
@@ -260,18 +402,21 @@ class AppState extends ChangeNotifier {
     busy = true;
     error = null;
     notifyListeners();
+    final startGeneration = _generation;
     try {
       await radio.start(host, _receive, (p) {
         if (_disposed) return;
         nearby[p.id] = p;
         notifyListeners();
+        _tryAutoJoin();
       }, _lost);
       if (startupFailure != null) throw StateError(startupFailure!);
-      if (_disposed) {
+      if (_disposed || startGeneration != _generation) {
         await radio.stop();
         return;
       }
       active = true;
+      _tryAutoJoin();
     } catch (e) {
       await radio.stop();
       nearby.clear();
@@ -289,31 +434,55 @@ class AppState extends ChangeNotifier {
     } finally {
       busy = false;
       _refresh();
+      _tryAutoJoin();
+      if (_autoAttempt && !active) _scheduleReconnect();
     }
   }
 
   Future<void> join(String link) async {
-    if (!active || busy || host || joining != null) {
+    if (_mesh != null || !active || busy || host || joining != null) {
       return;
     }
     joining = link;
+    final sessionGeneration = _generation;
+    final automaticJoin = _autoAttempt;
     busy = true;
     error = null;
     notifyListeners();
     try {
       await radio.join(link).timeout(const Duration(seconds: 20));
-      await radio.send(link, {'t': 'ask', 'who': Peer(identity, name)});
+      if (!active || sessionGeneration != _generation || joining != link) {
+        return;
+      }
+      if (automaticJoin) {
+        _autoClientNonce = freshId();
+        await radio.send(link, {
+          't': 'reconnect',
+          'id': identity,
+          'nonce': _autoClientNonce,
+        });
+      } else {
+        await radio.send(link, {
+          't': 'ask',
+          'who': Peer(identity, name),
+          'binaryMedia': 1,
+          'reconnect': 1,
+        });
+      }
       if (joining != null && current == null) {
         _approval = Timer(const Duration(seconds: 60), () {
-          unawaited(stop('No response from the host.'));
+          unawaited(stop('No response from the host.', _autoAttempt));
         });
       }
     } catch (_) {
-      await stop(
-        paired
-            ? 'Could not connect. Start a paired chat on the other phone first.'
-            : 'Could not join. Move closer and try again.',
-      );
+      if (!_disposed && sessionGeneration == _generation) {
+        await stop(
+          paired
+              ? 'Could not connect. Start a paired chat on the other phone first.'
+              : 'Could not join. Move closer and try again.',
+          automaticJoin,
+        );
+      }
     } finally {
       busy = false;
       notifyListeners();
@@ -321,12 +490,38 @@ class AppState extends ChangeNotifier {
   }
 
   bool get full => connected.length >= (groupName == null ? 1 : 6);
+
+  void startGroupFromPrivate() {
+    if (!active ||
+        !host ||
+        paired ||
+        groupId != null ||
+        current == null ||
+        connected.length != 1) {
+      throw StateError('Connect one person in a nearby chat first.');
+    }
+    if (_pending.isNotEmpty || _incoming.isNotEmpty) {
+      throw StateError('Wait for messages and files to finish sending first.');
+    }
+    groupId = freshId();
+    groupName = 'Nearby group';
+    current = _chat(
+      groupId!,
+      groupName!,
+      connected.values.toList(),
+      group: true,
+    );
+    _roster();
+    notifyListeners();
+  }
+
   Future<void> answer(String link, bool accept) async {
     final peer = requests.remove(link);
     if (peer == null) {
       return;
     }
     if (!accept ||
+        isBlocked(peer.id) ||
         full ||
         peer.id == identity ||
         connected.values.any((p) => p.id == peer.id)) {
@@ -334,6 +529,35 @@ class AppState extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    if (groupId == null && _reconnectCapabilities.remove(link)) {
+      final key = '${freshId()}${freshId()}';
+      final generation = _generation;
+      final linkVersion = _links[link] ?? 0;
+      try {
+        await _saveReconnect(
+          ReconnectTarget(
+            peer: peer,
+            key: key,
+            host: true,
+            paired: paired,
+            link: '',
+          ),
+        );
+        if (active && !isBlocked(peer.id)) _reconnectOffers[link] = key;
+      } catch (_) {
+        // The approved chat can proceed without automatic reconnect.
+      }
+      if (!active ||
+          _generation != generation ||
+          (_links[link] ?? 0) != linkVersion ||
+          isBlocked(peer.id) ||
+          full ||
+          connected.containsKey(link)) {
+        _reconnectOffers.remove(link);
+        return;
+      }
+    }
+    _autoAttempt = false;
     connected[link] = peer;
     current = _chat(
       groupId ?? 'dm-${peer.id}',
@@ -362,9 +586,14 @@ class AppState extends ChangeNotifier {
     for (final key in connected.keys) {
       _write(key, {
         't': 'yes',
+        'binaryMedia': 1,
         'room': groupId,
         'title': groupName,
         'who': Peer(identity, name),
+        if (_reconnectOffers.containsKey(key))
+          'reconnectKey': _reconnectOffers.remove(key),
+        if (_reconnectProofs.containsKey(key))
+          'reconnectProof': _reconnectProofs.remove(key),
         'others': [
           for (final e in connected.entries)
             if (e.key != key) e.value,
@@ -387,12 +616,14 @@ class AppState extends ChangeNotifier {
       return;
     }
     if (link.isEmpty || !host) {
-      unawaited(stop('Connection ended.'));
+      unawaited(stop('Connection ended.', _shouldRetryReconnect));
       return;
     }
     _resetLink(link);
+    _reconnectChallenges.remove(link);
     requests.remove(link);
     if (connected.remove(link) != null) {
+      connectionNotice = null;
       if (connected.isEmpty) {
         current = null;
       } else {
@@ -402,7 +633,19 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> stop([String? reason]) async {
+  Future<void> stop([String? reason, bool retry = false]) async {
+    final meshSession = _detachMesh();
+    connectionNotice = null;
+    _reconnectTimer?.cancel();
+    if (!retry) _reconnectEpoch++;
+    _autoConnecting = false;
+    _autoClientNonce = null;
+    _autoHostNonce = null;
+    _reconnectChallenges.clear();
+    _reconnectOffers.clear();
+    _reconnectCapabilities.clear();
+    _reconnectProofs.clear();
+    _autoAttempt = false;
     _resetMedia();
     _approval?.cancel();
     active = false;
@@ -411,7 +654,8 @@ class AppState extends ChangeNotifier {
     if (currentChat != null) {
       for (final m in currentChat.messages) {
         if (m.status == MessageStatus.pending ||
-            m.status == MessageStatus.sent) {
+            m.status == MessageStatus.sent ||
+            m.status == MessageStatus.receivedByHost) {
           m.status = MessageStatus.failed;
         }
       }
@@ -430,10 +674,15 @@ class AppState extends ChangeNotifier {
     error = reason;
     notifyListeners();
     try {
-      await radio.stop();
+      if (meshSession != null) {
+        await meshSession.stop();
+      } else {
+        await radio.stop();
+      }
     } finally {
       busy = false;
-      notifyListeners();
+      _refresh();
+      if (retry) _scheduleReconnect();
     }
   }
 
@@ -443,14 +692,20 @@ class AppState extends ChangeNotifier {
     }
     try {
       final kind = data['t'];
+      if (_handleReconnectPacket(link, data)) return;
       if (host && kind == 'ask' && !connected.containsKey(link)) {
         final peer = Peer.from(data['who']);
         if (full ||
+            isBlocked(peer.id) ||
             !RegExp(r'^[0-9a-f]{32}$').hasMatch(peer.id) ||
             peer.name.trim().isEmpty ||
             peer.name.characters.length > 40) {
           _write(link, {'t': 'no'});
           return;
+        }
+        _negotiateMedia(link, data);
+        if (data['reconnect'] == 1 && groupId == null) {
+          _reconnectCapabilities.add(link);
         }
         requests[link] = peer;
         notifyListeners();
@@ -458,31 +713,68 @@ class AppState extends ChangeNotifier {
       }
       if (!host && link == joining) {
         if (kind == 'no') {
-          unawaited(stop('Your request was declined.'));
+          unawaited(stop('Your request was declined.', _autoAttempt));
           return;
         }
         if (kind == 'yes') {
           final owner = Peer.from(data['who']);
+          if (_autoAttempt && !_verifyReconnectHost(owner, data)) {
+            unawaited(stop('Could not verify the saved phone.', true));
+            return;
+          }
           final String? group = data['room'];
           if (group != null && !RegExp(r'^[0-9a-f]{32}$').hasMatch(group)) {
+            return;
+          }
+          if (group != null &&
+              _conversations.any((c) => c.id == group && c.mesh)) {
             return;
           }
           final peers = [
             owner,
             for (final item in data['others']) Peer.from(item),
           ];
+          if (peers.any((peer) => isBlocked(peer.id))) {
+            unawaited(stop('Disconnected because a participant is blocked.'));
+            return;
+          }
           final String title = group == null ? owner.name : data['title'];
           if (title.characters.length > 40 || peers.length > 6) {
             return;
           }
           _approval?.cancel();
+          _negotiateMedia(link, data);
           connected[link] = owner;
+          final movedToGroup =
+              group != null && current != null && !current!.isGroup;
           current = _chat(
             group ?? 'dm-${owner.id}',
             title,
             peers,
             group: group != null,
           );
+          if (movedToGroup) {
+            connectionNotice =
+                '${owner.name} started a group. Your private chat remains separate.';
+          }
+          if (!_autoAttempt && group == null) {
+            final key = data['reconnectKey'];
+            if (key is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(key)) {
+              unawaited(
+                _saveReconnect(
+                  ReconnectTarget(
+                    peer: owner,
+                    key: key,
+                    host: false,
+                    paired: paired,
+                    link: link,
+                  ),
+                ).catchError((Object _) {}),
+              );
+            }
+          } else if (_autoAttempt && group == null) {
+            _onReconnected(owner);
+          }
           _syncReadReceipts(link);
           notifyListeners();
           return;
@@ -491,6 +783,10 @@ class AppState extends ChangeNotifier {
       final chat = current;
       final sender = connected[link];
       if (sender == null || chat == null) {
+        return;
+      }
+      if (isBlocked(sender.id)) {
+        unawaited(stop('Disconnected because a participant is blocked.'));
         return;
       }
       final String id = data['id'];
@@ -521,6 +817,7 @@ class AppState extends ChangeNotifier {
             existing.sourceId == sender.id &&
             existing.text == text) {
           _ackIncoming(link, chat, existing);
+          _relayText(chat, link, existing);
         }
         return;
       }
@@ -536,24 +833,20 @@ class AppState extends ChangeNotifier {
       );
       _push(chat, incoming);
       _ackIncoming(link, chat, incoming);
-      if (host && chat.isGroup) {
-        for (final other in connected.keys) {
-          if (other != link) {
-            _write(other, {
-              't': 'msg',
-              'id': id,
-              'author': author,
-              'text': text,
-            });
-          }
-        }
-      }
+      _relayText(chat, link, incoming);
     } catch (_) {
       _issue('Ignored an invalid message.');
     }
   }
 
   void send(Conversation chat, String body, {ChatMessage? retry}) {
+    if (chat.mesh) {
+      _sendMesh(chat, body, retry);
+      return;
+    }
+    if (chat.members.any((peer) => isBlocked(peer.id))) {
+      throw StateError('Unblock this user before sending messages.');
+    }
     if (retry?.attachment != null) {
       if (chat == current &&
           connected.isNotEmpty &&
@@ -588,7 +881,10 @@ class AppState extends ChangeNotifier {
     } else {
       notifyListeners();
     }
-    final targets = _beginDelivery(message);
+    final targets = _beginDelivery(
+      message,
+      includeConfirmed: retry != null && chat.isGroup && !host,
+    );
     if (targets.isEmpty) return;
     final attempt = _pending[message.id];
     unawaited(
@@ -614,12 +910,17 @@ class AppState extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _reconnectEpoch++;
+    _reconnectTimer?.cancel();
     _resetMedia();
     _approval?.cancel();
     for (final t in _deadlines.values) {
       t.cancel();
     }
-    if (active) {
+    final session = _detachMesh();
+    if (session != null) {
+      unawaited(session.stop());
+    } else if (active) {
       unawaited(radio.stop());
     }
     super.dispose();

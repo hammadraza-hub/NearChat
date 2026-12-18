@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show min, sqrt;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:audioplayers/audioplayers.dart';
@@ -11,25 +12,49 @@ import '../domain/media.dart';
 import '../state/app_state.dart';
 import '../services/media_vault.dart';
 
+// Bound outgoing photos separately from the existing receive and history limit.
+const photoBudget = 20 * 1024;
+const photoEdge = 720;
+
 Uint8List compressPhoto(Uint8List input) {
-  final original = img.decodeImage(input);
+  final original = img.decodeImage(input, frame: 0);
   if (original == null) {
     throw const FormatException('Choose a JPEG or PNG photo.');
   }
-  var photo = img.bakeOrientation(original);
-  photo.exif = img.ExifData();
-  photo.iccProfile = null;
-  for (final edge in [960, 720, 540, 400]) {
-    if (photo.width > edge || photo.height > edge) {
-      photo = photo.width >= photo.height
-          ? img.copyResize(photo, width: edge)
-          : img.copyResize(photo, height: edge);
-    }
-    final data = img.encodeJpg(photo, quality: edge == 960 ? 76 : 67);
-    if (data.length <= mediaLimit) return data;
+  final source = img.bakeOrientation(original);
+  source.exif = img.ExifData();
+  source.iccProfile = null;
+  final longest = source.width >= source.height ? source.width : source.height;
+  var edge = longest.clamp(1, photoEdge);
+  for (final quality in [68, 58, 50, 42, 36]) {
+    // Use the original pixels on each pass rather than recompressing a JPEG.
+    final photo = edge == longest
+        ? source
+        : img.copyResize(
+            source,
+            width: source.width >= source.height ? edge : null,
+            height: source.height > source.width ? edge : null,
+            interpolation: img.Interpolation.average,
+          );
+    final jpeg = img.encodeJpg(
+      photo,
+      quality: quality,
+      chroma: img.JpegChroma.yuv420,
+    );
+    if (jpeg.length <= photoBudget) return jpeg;
+    // A very detailed image needs a larger reduction than a mostly flat one.
+    final scale = sqrt(photoBudget / jpeg.length).clamp(0.5, 0.93);
+    edge = (edge * scale).round().clamp(min(192, edge), edge);
   }
   throw const FormatException('Choose a smaller photo.');
 }
+
+RecordConfig voiceConfig(AudioEncoder encoder) => RecordConfig(
+  encoder: encoder,
+  bitRate: 16000,
+  sampleRate: 16000,
+  numChannels: 1,
+);
 
 enum _Pick { camera, gallery, audio, voice }
 
@@ -141,8 +166,8 @@ class _MediaButtonState extends State<MediaButton> {
           source: action == _Pick.camera
               ? ImageSource.camera
               : ImageSource.gallery,
-          maxWidth: 1080,
-          maxHeight: 1080,
+          maxWidth: 960,
+          maxHeight: 960,
           imageQuality: 88,
           requestFullMetadata: false,
         );
@@ -180,7 +205,7 @@ class _MediaButtonState extends State<MediaButton> {
                   VoicePlayer(asset: asset, bytes: bytes),
                 const SizedBox(height: 12),
                 Text(
-                  '${asset.info} · ${chat.demo ? 'Local preview' : 'Bluetooth'}',
+                  '${asset.photo || action == _Pick.voice ? 'Compressed · ' : ''}${asset.info} · ${chat.demo ? 'Local preview' : 'Bluetooth'}',
                   style: Theme.of(ctx).textTheme.bodySmall,
                 ),
               ],
@@ -289,15 +314,7 @@ class _VoiceRecorderState extends State<_VoiceRecorder>
       }
       final path = await recordingPath(freshId());
       if (!mounted || finishing) return;
-      await _recorder.start(
-        RecordConfig(
-          encoder: encoder,
-          bitRate: 32000,
-          sampleRate: 24000,
-          numChannels: 1,
-        ),
-        path: path,
-      );
+      await _recorder.start(voiceConfig(encoder), path: path);
       if (!mounted || finishing) return;
       _clockWatch.start();
       setState(() => recording = true);

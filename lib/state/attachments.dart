@@ -9,6 +9,7 @@ extension ChatMedia on AppState {
     _timeouts.remove(link)?.cancel();
     _incoming.remove(link);
     _queues.remove(link);
+    _binaryMedia.remove(link);
     for (final message in current?.messages ?? <ChatMessage>[]) {
       if (_pending[message.id]?.contains(link) ?? false) _failDelivery(message);
     }
@@ -21,6 +22,7 @@ extension ChatMedia on AppState {
     }
     _timeouts.clear();
     _links.clear();
+    _binaryMedia.clear();
     _incoming.clear();
     _queues.clear();
   }
@@ -50,6 +52,13 @@ extension ChatMedia on AppState {
     Attachment asset,
     Uint8List bytes,
   ) async {
+    if (chat.mesh) {
+      await _sendMeshMedia(chat, asset, bytes);
+      return;
+    }
+    if (chat.members.any((peer) => isBlocked(peer.id))) {
+      throw StateError('Unblock this user before sending media.');
+    }
     if (!_conversations.contains(chat) ||
         (!chat.demo && (chat != current || connected.isEmpty))) {
       throw StateError('Reconnect to send.');
@@ -101,7 +110,10 @@ extension ChatMedia on AppState {
   }
 
   void _dispatch(Conversation chat, ChatMessage msg, Uint8List bytes) {
-    final targets = _beginDelivery(msg);
+    final targets = _beginDelivery(
+      msg,
+      includeConfirmed: chat.isGroup && !host,
+    );
     if (targets.isEmpty) return;
     final attempt = _pending[msg.id];
     final sent = <String, int>{};
@@ -157,11 +169,14 @@ extension ChatMedia on AppState {
       });
       for (int start = 0; start < bytes.length; start += chunkSize) {
         final end = (start + chunkSize).clamp(0, bytes.length);
+        final partBytes = Uint8List.sublistView(bytes, start, end);
         await part({
           't': 'chunk',
           'id': msg.id,
           'offset': start,
-          'data': base64Encode(Uint8List.sublistView(bytes, start, end)),
+          'data': _binaryMedia.contains(link)
+              ? partBytes
+              : base64Encode(partBytes),
         });
         if (epoch == _generation) progress?.call(end);
       }
@@ -252,9 +267,13 @@ extension ChatMedia on AppState {
           );
       if (existing == null) _push(chat, message);
       _ackIncoming(link, chat, message);
-      if (host && chat.isGroup && existing == null) {
+      if (host && chat.isGroup) {
         for (final other in recipients.keys) {
           if (connected[other]?.id != recipients[other]) continue;
+          if (!message.targets.contains(recipients[other]) ||
+              message.confirmed.contains(recipients[other])) {
+            continue;
+          }
           _sendFile(
             other,
             chat,

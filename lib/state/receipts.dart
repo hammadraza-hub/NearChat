@@ -1,9 +1,11 @@
 part of 'app_state.dart';
 
 extension ChatReceipts on AppState {
-  List<String> _beginDelivery(ChatMessage m) {
+  List<String> _beginDelivery(ChatMessage m, {bool includeConfirmed = false}) {
     if (m.targets.isEmpty) m.targets.addAll(connected.values.map((p) => p.id));
-    final remaining = m.targets.difference(m.confirmed);
+    final remaining = includeConfirmed
+        ? m.targets
+        : m.targets.difference(m.confirmed);
     final links = [
       for (final pair in connected.entries)
         if (remaining.contains(pair.value.id)) pair.key,
@@ -21,13 +23,19 @@ extension ChatReceipts on AppState {
   void _sent(ChatMessage m) {
     // A fast acknowledgement may arrive before the platform write completes.
     if (_disposed || !_pending.containsKey(m.id)) return;
-    m.status = MessageStatus.sent;
-    _deadlines[m.id] = Timer(
-      const Duration(seconds: 45),
-      () => _failDelivery(m),
-    );
+    if (m.status != MessageStatus.receivedByHost) {
+      m.status = MessageStatus.sent;
+    }
+    _startDeliveryDeadline(m);
     _save();
     _refresh();
+  }
+
+  void _startDeliveryDeadline(ChatMessage m) {
+    _deadlines.putIfAbsent(
+      m.id,
+      () => Timer(const Duration(seconds: 45), () => _failDelivery(m)),
+    );
   }
 
   Iterable<String> _relayTargets(Conversation chat, String source) =>
@@ -37,6 +45,23 @@ extension ChatReceipts on AppState {
             if (e.key != source) e.value.id,
         ]
       : const [];
+
+  void _relayText(Conversation chat, String source, ChatMessage message) {
+    if (!host || !chat.isGroup) return;
+    for (final entry in connected.entries) {
+      if (entry.key == source ||
+          !message.targets.contains(entry.value.id) ||
+          message.confirmed.contains(entry.value.id)) {
+        continue;
+      }
+      _write(entry.key, {
+        't': 'msg',
+        'id': message.id,
+        'author': message.author,
+        'text': message.text,
+      });
+    }
+  }
 
   void _ackIncoming(String link, Conversation chat, ChatMessage m) {
     _write(link, {'t': 'ack', 'id': m.id});
@@ -56,7 +81,11 @@ extension ChatReceipts on AppState {
     m.seenHere = true;
     m.reportDue = true;
     if (chat.unread > 0) chat.unread--;
-    _report(chat, m);
+    if (chat.mesh) {
+      _meshReceipt(chat, m, 'read');
+    } else {
+      _report(chat, m);
+    }
     _save();
     _refresh();
   }
@@ -65,7 +94,9 @@ extension ChatReceipts on AppState {
     final chat = current;
     if (chat == null) return;
     for (final m in chat.messages) {
-      if (!m.isMine && m.sourceId == connected[link]?.id && m.reportDue) {
+      if (!m.isMine &&
+          m.sourceId == connected[link]?.id &&
+          (m.reportDue || (host && chat.isGroup))) {
         _report(chat, m);
       }
     }
@@ -132,6 +163,15 @@ extension ChatReceipts on AppState {
         _report(chat, m);
         _save();
       }
+      return true;
+    }
+    if (guestMessage && kind == 'ack') {
+      if (_pending.containsKey(id) && m.status != MessageStatus.delivered) {
+        m.status = MessageStatus.receivedByHost;
+        _startDeliveryDeadline(m);
+      }
+      _save();
+      _refresh();
       return true;
     }
     _pending[id]?.remove(link);

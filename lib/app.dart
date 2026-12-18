@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 import 'state/app_state.dart';
 import 'ui/screens.dart';
 import 'ui/splash.dart';
+import 'ui/terms_screen.dart';
+import 'config/legal_links.dart';
 import 'package:flutter/services.dart';
 
 class NearChatApp extends StatelessWidget {
@@ -12,12 +14,55 @@ class NearChatApp extends StatelessWidget {
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: state,
     builder: (context, _) => MaterialApp(
-      title: 'NearChat',
+      title: 'Bluetooth Chat',
       debugShowCheckedModeBanner: false,
       themeMode: state.darkMode ? ThemeMode.dark : ThemeMode.light,
       theme: _theme(Brightness.light),
       darkTheme: _theme(Brightness.dark),
-      home: EntryScreen(state: state),
+      builder: (context, child) => LayoutBuilder(
+        builder: (context, constraints) {
+          final media = MediaQuery.of(context);
+          final width = constraints.maxWidth > 900
+              ? 720.0
+              : constraints.maxWidth;
+          final gutter = (constraints.maxWidth - width) / 2;
+          EdgeInsets adjusted(EdgeInsets insets) => insets.copyWith(
+            left: (insets.left - gutter).clamp(0.0, double.infinity),
+            right: (insets.right - gutter).clamp(0.0, double.infinity),
+          );
+          return ColoredBox(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            child: Center(
+              child: SizedBox(
+                width: width,
+                height: constraints.maxHeight,
+                child: MediaQuery(
+                  data: media.copyWith(
+                    size: Size(width, constraints.maxHeight),
+                    padding: adjusted(media.padding),
+                    viewPadding: adjusted(media.viewPadding),
+                    viewInsets: adjusted(media.viewInsets),
+                  ),
+                  child: child ?? const SizedBox.shrink(),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+      home: state.preferences.getInt(acceptedTermsKey) == currentTermsVersion
+          ? EntryScreen(state: state)
+          : TermsScreen(
+              onAccept: () async {
+                if (!await state.preferences.setInt(
+                  acceptedTermsKey,
+                  currentTermsVersion,
+                )) {
+                  throw StateError('Could not save acceptance');
+                }
+                state.notifyTermsAccepted();
+              },
+            ),
     ),
   );
 
@@ -101,7 +146,7 @@ class _NearChatStartupState extends State<NearChatStartup> {
             child: Padding(
               padding: EdgeInsets.all(24),
               child: Text(
-                'NearChat could not load local settings. Please restart the app.',
+                'Bluetooth Chat could not load local settings. Please restart the app.',
               ),
             ),
           ),
@@ -114,7 +159,7 @@ class _NearChatStartupState extends State<NearChatStartup> {
     }
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'NearChat',
+      title: 'Bluetooth Chat',
       home: Material(
         color: skyBlue,
         child: GestureDetector(
