@@ -27,6 +27,8 @@ extension AutomaticReconnect on AppState {
     }
   }
 
+  void resumePreviousConnection() => _scheduleReconnect(immediate: true);
+
   void beginAutoReconnect() {
     if (_autoStarted) return;
     _autoStarted = true;

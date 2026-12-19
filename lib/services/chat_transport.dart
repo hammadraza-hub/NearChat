@@ -32,12 +32,15 @@ class BluetoothRadio implements Radio {
   BluetoothRadio({
     PeripheralManager Function()? createPeripheralManager,
     CentralManager Function()? createCentralManager,
-  }) : _createPeripheralManager =
+    bool? useAndroidAdapter,
+  }) : _useAndroidAdapter = useAndroidAdapter ?? isAndroid,
+       _createPeripheralManager =
            createPeripheralManager ?? PeripheralManager.new,
        _createCentralManager = createCentralManager ?? CentralManager.new;
 
   final PeripheralManager Function() _createPeripheralManager;
   final CentralManager Function() _createCentralManager;
+  final bool _useAndroidAdapter;
   static bool get isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   bool paired = false;
@@ -80,6 +83,15 @@ class BluetoothRadio implements Radio {
         TargetPlatform.iOS,
       ].contains(defaultTargetPlatform);
 
+  Future<void> requestRelayAccess() async {
+    if (_useAndroidAdapter) {
+      await AndroidNearby().prepare('mesh');
+    } else {
+      await _prepare(_createCentralManager());
+      await _prepare(_createPeripheralManager());
+    }
+  }
+
   Future<void> _prepare(BluetoothLowEnergyManager manager) async {
     if (manager.state == BluetoothLowEnergyState.unknown) {
       try {
@@ -88,7 +100,7 @@ class BluetoothRadio implements Radio {
         /* Recheck below. */
       }
     }
-    if (defaultTargetPlatform == TargetPlatform.android &&
+    if (_useAndroidAdapter &&
         manager.state == BluetoothLowEnergyState.unauthorized) {
       if (await manager.authorize() &&
           manager.state == BluetoothLowEnergyState.unauthorized) {
@@ -156,7 +168,7 @@ class BluetoothRadio implements Radio {
     if (paired && meshMode) {
       throw StateError('Paired Bluetooth does not support mesh connections.');
     }
-    if (isAndroid) {
+    if (_useAndroidAdapter) {
       final android = _android = AndroidNearby(
         onScanFinished: () {
           if (epoch == _epoch) onScanFinished?.call();
@@ -202,7 +214,9 @@ class BluetoothRadio implements Radio {
           break;
         } on PlatformException catch (e) {
           final detail = '${e.code} ${e.message}';
-          if (!isAndroid || !detail.contains('IllegalStateException')) rethrow;
+          if (!_useAndroidAdapter || !detail.contains('IllegalStateException')) {
+            rethrow;
+          }
           if (attempt >= 2) {
             throw StateError(
               'Could not open Bluetooth chat service. Turn Bluetooth off and on, then try again. If it continues, restart the phone.',
@@ -219,7 +233,7 @@ class BluetoothRadio implements Radio {
           }
         }),
       );
-      if (defaultTargetPlatform == TargetPlatform.android) {
+      if (_useAndroidAdapter) {
         _subs.add(
           m.connectionStateChanged.listen((e) {
             if (e.state == ConnectionState.disconnected) {
@@ -288,7 +302,7 @@ class BluetoothRadio implements Radio {
         );
       }
 
-      if (!isAndroid) {
+      if (!_useAndroidAdapter) {
         _subs.add(m.discovered.listen((e) => register(e.peripheral)));
       }
       _subs.add(
@@ -307,7 +321,7 @@ class BluetoothRadio implements Radio {
           }
         }),
       );
-      if (isAndroid) {
+      if (_useAndroidAdapter) {
         await _android!.scan(
           _service.toString(),
           (address) async {
@@ -354,7 +368,7 @@ class BluetoothRadio implements Radio {
     }
 
     try {
-      if (!meshMode && isAndroid) {
+      if (!meshMode && _useAndroidAdapter) {
         await _android!.stopScan();
       } else if (!meshMode) {
         await m.stopDiscovery();
@@ -362,7 +376,7 @@ class BluetoothRadio implements Radio {
       check();
       await m.connect(device).timeout(const Duration(seconds: 15));
       check();
-      if (defaultTargetPlatform == TargetPlatform.android) {
+      if (_useAndroidAdapter) {
         try {
           await m
               .requestMTU(device, mtu: 517)
@@ -436,7 +450,7 @@ class BluetoothRadio implements Radio {
                   device!,
                   type: GATTCharacteristicWriteType.withResponse,
                 );
-          _payloads[link] = maximum.clamp(20, isAndroid ? 512 : 244);
+          _payloads[link] = maximum.clamp(20, _useAndroidAdapter ? 512 : 244);
         } catch (_) {
           _payloads[link] = 20;
         }
@@ -488,7 +502,7 @@ class BluetoothRadio implements Radio {
     }
     if (client != null) {
       try {
-        if (!isAndroid) await client.stopDiscovery();
+        if (!_useAndroidAdapter) await client.stopDiscovery();
       } catch (_) {}
       if (_link != null) {
         try {

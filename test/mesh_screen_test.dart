@@ -29,9 +29,22 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
+      // Web Bluetooth tests use a fake clock, but WebCrypto completes on the
+      // browser event loop. Give both loops time before checking the UI.
+      Future<void> pumpUntil(bool Function() ready) async {
+        for (var i = 0; i < 200 && !ready(); i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        expect(ready(), isTrue);
+      }
+
       Future<AppState> phone(String name, FakeRadio radio) async {
         SharedPreferences.setMockInitialValues({
           'profile.name': name,
+          'bluetooth.relayAllowed': true,
           'legal.acceptedTermsVersion': 1,
         });
         final s = AppState(
@@ -52,21 +65,17 @@ void main() {
       await tester.pumpWidget(NearChatApp(state: a));
       await tester.pumpAndSettle();
       await tester.tap(find.text('New chat'));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text('Mesh chat'));
-      await tester.tap(find.text('Mesh chat'));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-      await tester.ensureVisible(find.text('Link'));
-      await tester.tap(find.text('Link'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Approve link'));
-      await tester.pump();
-      b.mesh!.answer('ab', true);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byTooltip('Approve link'), findsNothing);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Verify'));
-      await tester.pumpAndSettle();
-      if (find.text('Code').evaluate().isNotEmpty) {
+      await pumpUntil(
+        () =>
+            find.text('Verify safety code').evaluate().isNotEmpty ||
+            find.text('Code').evaluate().isNotEmpty,
+      );
+      if (find.text('Verify safety code').evaluate().isEmpty) {
         await tester.tap(find.text('Code'));
         await tester.pumpAndSettle();
       }
@@ -77,13 +86,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Chat'), findsNothing);
       b.mesh!.confirm(a.identity, pending, pending.safetyCode);
+      await pumpUntil(() => find.text('Chat').evaluate().isNotEmpty);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Chat'));
       await tester.pumpAndSettle();
-      expect(find.text('Verified mesh · Encrypted'), findsOneWidget);
+      expect(find.text('Verified · Encrypted'), findsOneWidget);
       await tester.enterText(find.byType(TextField), 'from the composer');
       await tester.pump();
       await tester.tap(find.byTooltip('Send'));
+      await pumpUntil(
+        () =>
+            a.conversations.single.messages.last.status ==
+            MessageStatus.delivered,
+      );
       await tester.pumpAndSettle();
       expect(b.conversations.single.messages.single.text, 'from the composer');
       expect(

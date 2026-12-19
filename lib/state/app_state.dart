@@ -36,6 +36,7 @@ class AppState extends ChangeNotifier {
        identity = preferences.getString('identity') ?? freshId();
   final SharedPreferences preferences;
   final History? history;
+  Timer? _relayRetry;
   LiveMesh? _mesh;
   LiveMesh? get mesh => _mesh;
   late MeshChatMessages _meshText;
@@ -341,7 +342,7 @@ class AppState extends ChangeNotifier {
   }
 
   void forget(Conversation c) {
-    if (current == c || (c.mesh && _mesh != null)) {
+    if (current == c || (usesRelay(c) && _mesh != null)) {
       throw StateError('Disconnect first.');
     }
     _conversations.remove(c);
@@ -372,6 +373,7 @@ class AppState extends ChangeNotifier {
     if (active || busy) {
       return;
     }
+    _relayRetry?.cancel();
     host = hosting;
     _scanFinished = false;
     paired = usePaired && supportsPaired && group == null;
@@ -653,6 +655,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> stop([String? reason, bool retry = false]) async {
+    _relayRetry?.cancel();
     _candidateTimer?.cancel();
     _candidateTimer = null;
     if (!retry) _recentReconnectLinks.clear();
@@ -862,7 +865,7 @@ class AppState extends ChangeNotifier {
   }
 
   void send(Conversation chat, String body, {ChatMessage? retry}) {
-    if (chat.mesh) {
+    if (usesRelay(chat)) {
       _sendMesh(chat, body, retry);
       return;
     }
@@ -931,6 +934,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _relayRetry?.cancel();
     _candidateTimer?.cancel();
     _disposed = true;
     _reconnectEpoch++;

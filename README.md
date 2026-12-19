@@ -2,11 +2,11 @@
 
 Flutter text, photo and audio chat for nearby phones. A brief, skippable splash appears during local startup. The seven main screens share the same Material theme on Android, iOS and the browser preview.
 
-## Mesh chat
+## Nearby chat
 
-Open **Nearby → Mesh chat** on all phones. For a three-phone chain, link A to B, then B to C. Approve each link on both phones. On A, choose **Verify** beside C, then open **Code** on both phones. Compare the two codes in person or on an independent trusted call. Enter the other phone’s code on each device. Both users should see **Chat**. The relay can participate without verifying a chat or reading its contents.
+After accepting the terms, allow Bluetooth relaying on each phone. Keep the app open and Bluetooth on. Nearby links form automatically. For example, A and C can chat through B when both are in range of B. On A, choose **Verify** beside C, then open **Code** on both phones. Compare the two codes in person or on an independent trusted call. Enter the other phone’s code on each device. Both users should see **Chat**. The relay can participate without verifying a chat or reading its contents.
 
-For a group, verify every pair first. Select **New mesh group**, invite two to six people and accept on the other phones. Open the group once everyone is connected. The group and private mesh conversations have their own local history. See [the phone test procedure](docs/BLUETOOTH.md) for interruption and retry checks.
+For a group, verify every pair first. Select **New group**, invite two to six people and accept on the other phones. Open the group once everyone is connected. History stays on each endpoint. Private text waits on the sender when the route goes offline. See [the phone test procedure](docs/BLUETOOTH.md) for interruption and retry checks.
 
 ## Run
 
@@ -24,7 +24,7 @@ Android requires the Android SDK and Java. iOS requires a Mac, Xcode, signing an
 
 ## If Android discovery finds no chats
 
-Keep both screens awake and allow Nearby devices. On Android 11 and earlier, also enable Location for scanning. Start on only one phone. Wait for **Broadcasting chat**, then try **Find a chat** on the other phone. If the scan times out after 25 seconds, try swapping roles.
+Keep Bluetooth on, the app open and Nearby devices permission enabled on each phone. On Android 11 and earlier, also enable Location for scanning. For a first check, put two phones next to one another and look in **Nearby**. For a routed check, keep a third relay phone within range of each endpoint.
 
 The moving radar shows an active scan. Green dots appear as chats are discovered. The positions are illustrative and do not indicate direction or distance. With reduced motion enabled, the radar stays still and the count updates as usual.
 
@@ -32,10 +32,10 @@ For a private chat between two Android phones, pair them in the phones’ Blueto
 
 ## Try it on two phones
 
-1. Choose a display name and avatar on each phone. No account is needed.
-2. Keep Bluetooth Chat in the foreground. Enable Bluetooth. On the first phone select **Nearby → Start a chat**. For a group use **Create group** instead.
-3. On the other phone choose **Nearby → Find a chat**, select a Bluetooth Chat device and press **Join**. Grant the system permissions. Older Android phones may require Location.
-4. The host approves the request on Nearby. Both participants can open the conversation. To add more group members, return to Nearby. Keep the host connected. A single group supports up to six guests, subject to the phones' Bluetooth capabilities.
+1. Accept the terms, allow relaying and grant Bluetooth access on each phone.
+2. Choose a display name and avatar. Open **Nearby** on both phones.
+3. Tap **Verify** for the person you want to chat with. Compare the displayed codes and confirm the matching code on each phone.
+4. Tap **Chat**. The same conversation uses either a direct link or a route through participating phones.
 5. Try a message, emoji and Urdu. Incoming items are saved locally. Outgoing messages show delivery ticks in both the chat and the conversation list.
 6. Open chat details to disconnect or delete an inactive conversation. Settings controls nickname, avatar, appearance and local history.
 
@@ -61,7 +61,7 @@ Open a connected chat. Keep all participating phones, including any relay phones
 
 ## Limits and checks
 
-- Keep BLE in the foreground. Direct and paired chats do not use end-to-end encryption. Direct group hosts can read group messages. The separate experimental Mesh chat mode uses per-recipient encryption and manual verification. Its protocol has not been independently audited. Mesh phones share discovery metadata and relay only over live links.
+- Keep BLE in the foreground. Direct and paired chats do not use end-to-end encryption. Direct group hosts can read group messages. Nearby chat uses per-recipient encryption and manual verification. Its protocol has not been independently audited. Relay phones share discovery metadata and relay only over live links.
 - Chat text and media are stored on the phone in the app support directory. There is no cloud restore. Clearing app storage or uninstalling the app can permanently erase history.
 - The protocol tests simulate three endpoints. Live Firestore path isolation was checked with two temporary anonymous identities. Real Android and iOS interoperability and Apple builds still need verification. See [Bluetooth](docs/BLUETOOTH.md).
 - Source includes no Google account credentials. Do not put service-account keys in the app.

@@ -81,7 +81,7 @@ extension ChatReceipts on AppState {
     m.seenHere = true;
     m.reportDue = true;
     if (chat.unread > 0) chat.unread--;
-    if (chat.mesh) {
+    if (usesRelay(chat)) {
       _meshReceipt(chat, m, 'read');
     } else {
       _report(chat, m);

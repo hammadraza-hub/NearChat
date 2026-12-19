@@ -38,7 +38,7 @@ class MeshPanel extends StatelessWidget {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, update) => AlertDialog(
-          title: const Text('New mesh group'),
+          title: const Text('New group'),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -113,7 +113,7 @@ class MeshPanel extends StatelessWidget {
         Row(
           children: [
             Expanded(
-              child: Text('Mesh chat', style: theme.textTheme.headlineSmall),
+              child: Text('Nearby chat', style: theme.textTheme.headlineSmall),
             ),
             TextButton(
               onPressed: state.busy ? null : () => state.stop(),
@@ -128,42 +128,14 @@ class MeshPanel extends StatelessWidget {
             scanning: state.active && mesh.outgoing == null,
           ),
           const Text(
-            'Open Mesh chat on every phone. Link nearby phones one pair at a time. Both people must approve each link.',
+            'Looking for people within reach of this phone or a nearby relay.',
           ),
         ],
         const SizedBox(height: 8),
         const Text(
-          'Keep the app open. Linked phones share names and IDs and relay encrypted messages while connected. Compare safety codes with each chat partner.',
+          'Compare safety codes with your chat partner to start messaging. Keep the app open on each phone along the route.',
         ),
-        for (final e in mesh.requests.entries)
-          Card(
-            child: ListTile(
-              title: Text(e.value.name),
-              subtitle: const Text('Allow this mesh link?'),
-              onTap: () => showUserSafetyActions(context, state, e.value),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    tooltip: 'Decline link',
-                    onPressed: () => mesh.answer(e.key, false),
-                    icon: const Icon(Icons.close),
-                  ),
-                  IconButton.filled(
-                    tooltip: 'Approve link',
-                    onPressed: () => mesh.answer(e.key, true),
-                    icon: const Icon(Icons.check),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        if (mesh.waitingForApproval)
-          const ListTile(
-            leading: Icon(Icons.schedule),
-            title: Text('Waiting for link approval'),
-          ),
-        if (mesh.paths.isNotEmpty) heading('People on this mesh'),
+        if (mesh.paths.isNotEmpty) heading('People within reach'),
         for (final path in mesh.paths.values)
           Builder(
             builder: (context) {
@@ -193,11 +165,7 @@ class MeshPanel extends StatelessWidget {
                   onTap: () => showUserSafetyActions(context, state, p),
                   trailing: TextButton(
                     onPressed: ready
-                        ? () => open(
-                            state.conversations.firstWhere(
-                              (c) => c.id == 'mesh-dm-${p.id}',
-                            ),
-                          )
+                        ? () => open(state.privateChatFor(p.id)!)
                         : waiting
                         ? null
                         : () => _verify(context, p),
@@ -250,7 +218,7 @@ class MeshPanel extends StatelessWidget {
               ),
             ),
           ),
-        if (groups.isNotEmpty || mesh.paths.length >= 2) heading('Mesh groups'),
+        if (groups.isNotEmpty || mesh.paths.length >= 2) heading('Groups'),
         for (final c in groups)
           ListTile(
             title: Text(c.title),
@@ -273,20 +241,8 @@ class MeshPanel extends StatelessWidget {
                 ? null
                 : () => _group(context, verified),
             icon: const Icon(Icons.group_add_outlined),
-            label: const Text('New mesh group'),
+            label: const Text('New group'),
           ),
-        if (mesh.outgoing == null && state.nearby.isNotEmpty) ...[
-          heading('Nearby phones'),
-          for (final p in state.nearby.values)
-            ListTile(
-              leading: const Icon(Icons.bluetooth),
-              title: Text(p.name),
-              trailing: TextButton(
-                onPressed: state.active ? () => mesh.join(p.id) : null,
-                child: const Text('Link'),
-              ),
-            ),
-        ],
       ],
     );
   }

@@ -20,6 +20,7 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       SharedPreferences.setMockInitialValues({
         'profile.name': 'Ayesha',
+        'bluetooth.relayAllowed': true,
         'legal.acceptedTermsVersion': 1,
       });
       final state = AppState(await SharedPreferences.getInstance());

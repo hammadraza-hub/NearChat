@@ -8,7 +8,10 @@ import 'package:nearchat/ui/splash.dart';
 
 void main() {
   setUp(() {
-    SharedPreferences.setMockInitialValues({'legal.acceptedTermsVersion': 1});
+    SharedPreferences.setMockInitialValues({
+      'bluetooth.relayAllowed': true,
+      'legal.acceptedTermsVersion': 1,
+    });
   });
 
   testWidgets('Splash runs once and opens the saved profile in both themes', (

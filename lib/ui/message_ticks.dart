@@ -21,6 +21,7 @@ class MessageTicks extends StatelessWidget {
         : message.status;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final (icon, label) = switch (status) {
+      MessageStatus.queued => (Icons.schedule_rounded, 'Waiting for a route'),
       MessageStatus.pending => (Icons.schedule_rounded, 'Sending'),
       MessageStatus.sent => (Icons.done_rounded, 'Sent'),
       MessageStatus.receivedByHost => (Icons.done_rounded, 'Received by host'),

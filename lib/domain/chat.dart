@@ -11,6 +11,7 @@ String freshId() {
 
 enum MessageStatus {
   localPreview,
+  queued,
   pending,
   sent,
   delivered,

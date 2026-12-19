@@ -34,6 +34,7 @@ void main() {
     sent.clear();
     SharedPreferences.setMockInitialValues({
       'profile.name': 'Ali',
+      'bluetooth.relayAllowed': true,
       'legal.acceptedTermsVersion': 1,
     });
     messenger.setMockMethodCallHandler(channel, (call) async {

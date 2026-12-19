@@ -34,6 +34,7 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({
         'profile.name': 'Ali',
+        'bluetooth.relayAllowed': true,
         'legal.acceptedTermsVersion': 1,
       });
       final radio = ScanRadio();
@@ -43,6 +44,8 @@ void main() {
       );
       addTearDown(state.dispose);
       await tester.pumpWidget(NearChatApp(state: state));
+      await state.stop();
+      await tester.pump();
       await tester.tap(find.text('New chat'));
       await tester.pumpAndSettle();
       final radar = find.byType(DiscoveryRadar);

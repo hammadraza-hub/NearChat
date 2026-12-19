@@ -52,7 +52,7 @@ extension ChatMedia on AppState {
     Attachment asset,
     Uint8List bytes,
   ) async {
-    if (chat.mesh) {
+    if (usesRelay(chat)) {
       await _sendMeshMedia(chat, asset, bytes);
       return;
     }

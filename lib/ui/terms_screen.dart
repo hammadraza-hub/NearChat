@@ -84,12 +84,12 @@ class _TermsScreenState extends State<TermsScreen> {
                   const _TermsSection(
                     title: 'Nearby connections',
                     body:
-                        'Bluetooth depends on permissions, device support, distance and the app being open. In direct groups the host reads and relays messages. In Mesh chat, participating phones share names, device IDs and routes, and forward encrypted packets while connected. Only approve links you trust.',
+                        'Bluetooth depends on permissions, device support, distance and the app being open. In direct groups the host reads and relays messages. After you allow relaying, Nearby automatically connects participating phones, shares names, device IDs and routes, and forwards encrypted packets while connected. You can withdraw relay permission in Settings.',
                   ),
                   const _TermsSection(
                     title: 'Your messages and data',
                     body:
-                        'Direct chats do not use end-to-end encryption. Mesh chat encrypts messages and media separately for each verified recipient. Compare safety codes with each person independently. Recipients can keep copies. Chat history stays on your device without cloud backup. Clearing app data or uninstalling can erase it.',
+                        'Legacy direct and paired chats do not use end-to-end encryption. Nearby chat encrypts messages and media separately for each verified recipient. Compare safety codes with each person independently. Recipients can keep copies. Chat history stays on your device without cloud backup. Clearing app data or uninstalling can erase it.',
                   ),
                   const _TermsSection(
                     title: 'Your responsibility',

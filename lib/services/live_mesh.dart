@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/widgets.dart';
@@ -55,7 +56,7 @@ class LiveMesh {
         if (route == null || !_known(id)) return null;
         return (route.link, route.revision);
       },
-      onFound: found,
+      onFound: _discovered,
       onDirectPacket: _direct,
       onLost: (link) {
         if (link.isEmpty) {
@@ -84,6 +85,45 @@ class LiveMesh {
   }
 
   final Radio radio;
+  final _candidates = <String>[];
+  final _random = Random();
+  Timer? _dialTimer;
+  final _suspended = <String>{};
+  Timer? _confirmationRetry;
+
+  void _discovered(Peer peer) {
+    found(peer);
+    if (_candidates.contains(peer.id)) return;
+    if (_candidates.length == 64) _candidates.removeAt(0);
+    _candidates.add(peer.id);
+    _scheduleDial();
+  }
+
+  void _scheduleDial() {
+    if (!_running ||
+        _timer == null ||
+        outgoing != null ||
+        _dialTimer != null ||
+        _candidates.isEmpty) {
+      return;
+    }
+    _dialTimer = Timer(Duration(milliseconds: 150 + _random.nextInt(600)), () {
+      _dialTimer = null;
+      if (!_running || outgoing != null) return;
+      for (final id in _candidates.toList()) {
+        if (_neighbours.containsKey(id) ||
+            (id.startsWith('out:') &&
+                _neighbours.containsKey('in:${id.substring(4)}'))) {
+          continue;
+        }
+        _candidates.remove(id);
+        _candidates.add(id);
+        unawaited(join(id));
+        break;
+      }
+    });
+  }
+
   final Peer me;
   final bool Function(String id) blocked;
   final VoidCallback changed, onRadioOff;
@@ -113,13 +153,16 @@ class LiveMesh {
   bool verifying(String id) =>
       _waiting.containsKey(id) || secure.exchange.waiting(id);
   bool hasPeer(String id) =>
-      paths.containsKey(id) || _neighbours.values.any((n) => n.peer.id == id);
+      paths.containsKey(id) ||
+      _suspended.contains(id) ||
+      _neighbours.values.any((n) => n.peer.id == id);
 
   Future<void> start() async {
     _running = true;
     await secure.start();
     if (_running) {
       _timer = Timer.periodic(const Duration(seconds: 12), (_) => _tick());
+      _scheduleDial();
     }
   }
 
@@ -134,7 +177,6 @@ class LiveMesh {
       _joinTimeout = Timer(const Duration(seconds: 60), () {
         if (_nonce == token) {
           _reject(link);
-          problem('No approval received. Try connecting again.');
         }
       });
       await secure.router.sendDirect(link, {
@@ -145,7 +187,6 @@ class LiveMesh {
     } catch (_) {
       if (_running && _nonce == token) {
         _remove(link);
-        problem('Could not open this mesh link. Check both phones.');
       }
     }
   }
@@ -204,6 +245,7 @@ class LiveMesh {
       if (kind == 'hello') {
         _sendDirect(link, {'t': 'welcome', 'token': token, 'who': me.toJson()});
       }
+      answer(link, true);
       changed();
       return;
     }
@@ -237,7 +279,7 @@ class LiveMesh {
       if (outgoing == link) _joinTimeout?.cancel();
       secure.approveLink(link);
       n.lastSeen = DateTime.now();
-      _rebuild();
+      _rebuild(newLink: true);
     }
     changed();
   }
@@ -298,7 +340,7 @@ class LiveMesh {
     _rebuild();
   }
 
-  void _rebuild() {
+  void _rebuild({bool newLink = false}) {
     final next = <String, MeshPath>{};
     for (final e in _neighbours.entries) {
       final n = e.value;
@@ -318,13 +360,30 @@ class LiveMesh {
         next[id]?.link == paths[id]?.link &&
         next[id]?.revision == paths[id]?.revision &&
         next[id]?.peer.name == paths[id]?.peer.name;
-    if (next.length == paths.length && next.keys.every(same)) return;
+    if (next.length == paths.length && next.keys.every(same)) {
+      // A fast peer can advertise while our permit is still being sent.
+      // Announce the routes once this link can carry our reply.
+      if (newLink) _publish();
+      return;
+    }
     for (final id in paths.keys.where((id) => !same(id)).toList()) {
-      _forget(id);
+      if (_verified.remove(id) || _waiting.containsKey(id)) {
+        _waiting.remove(id);
+        if (_suspended.length >= 64) _forget(_suspended.first);
+        _suspended.add(id);
+        onOffline(id);
+      } else {
+        _forget(id);
+      }
     }
     paths
       ..clear()
       ..addAll(next);
+    for (final id in next.keys.where(_suspended.contains).toList()) {
+      _suspended.remove(id);
+      _awaitConfirmation(id);
+    }
+    _scheduleDial();
     _publish();
     changed();
   }
@@ -370,6 +429,7 @@ class LiveMesh {
 
   void _tick() {
     final now = DateTime.now();
+    _scheduleDial();
     for (final e in _neighbours.entries.toList()) {
       if (now.difference(e.value.lastSeen).inSeconds > 60) _reject(e.key);
     }
@@ -378,8 +438,6 @@ class LiveMesh {
       if (now.difference(e.value).inMinutes >= 2) {
         _forget(e.key);
         problem('Verification timed out. Request a new safety code.');
-      } else {
-        _signal(e.key, 'ready');
       }
     }
   }
@@ -401,10 +459,24 @@ class LiveMesh {
     }
     final cipher = secure.confirm(peer, code);
     codes.remove(peer);
-    _waiting[peer] = DateTime.now();
-    _signal(peer, 'ready');
+    _awaitConfirmation(peer);
     changed();
     return cipher;
+  }
+
+  void _awaitConfirmation(String peer) {
+    _waiting[peer] = DateTime.now();
+    _signal(peer, 'ready');
+    _confirmationRetry ??= Timer.periodic(const Duration(seconds: 2), (timer) {
+      if (!_running || _waiting.isEmpty) {
+        timer.cancel();
+        _confirmationRetry = null;
+        return;
+      }
+      for (final id in _waiting.keys.toList()) {
+        if (_known(id)) _signal(id, 'ready');
+      }
+    });
   }
 
   void _signal(String peer, String kind) {
@@ -437,6 +509,7 @@ class LiveMesh {
   }
 
   void _forget(String id) {
+    _suspended.remove(id);
     codes.remove(id);
     _waiting.remove(id);
     _verified.remove(id);
@@ -446,6 +519,8 @@ class LiveMesh {
 
   Future<void> stop() async {
     _running = false;
+    _dialTimer?.cancel();
+    _confirmationRetry?.cancel();
     _timer?.cancel();
     _joinTimeout?.cancel();
     final links = secure.router.liveLinks;

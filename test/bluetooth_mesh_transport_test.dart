@@ -188,6 +188,19 @@ class FakeClient implements ble.CentralManager {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+// Exercise the mobile entry point even when the test runner is a browser.
+class _MobileApp extends AppState {
+  _MobileApp(
+    super.preferences, {
+    super.transport,
+    super.history,
+    super.mediaVault,
+  });
+
+  @override
+  bool get demo => false;
+}
+
 // Simulate only the OS Bluetooth managers. The app builds, fragments, routes
 // and decodes the frames, using different local link IDs at each endpoint.
 class _Phone {
@@ -209,9 +222,10 @@ class _Phone {
   Future<void> start(String name) async {
     SharedPreferences.setMockInitialValues({
       'profile.name': name,
+      'bluetooth.relayAllowed': true,
       'legal.acceptedTermsVersion': 1,
     });
-    app = AppState(
+    app = _MobileApp(
       await SharedPreferences.getInstance(),
       transport: BluetoothRadio(
         createPeripheralManager: () => host,
@@ -260,13 +274,7 @@ class _Phone {
     client.discoveries.add(
       ble.DiscoveredEventArgs(other.peer, -40, ble.Advertisement()),
     );
-    await app.mesh!.join(app.nearby.keys.single);
-    await live.until(
-      () =>
-          app.mesh!.requests.isNotEmpty && other.app.mesh!.requests.isNotEmpty,
-    );
-    app.mesh!.answer('out:${other.peer.uuid}', true);
-    other.app.mesh!.answer('in:${peer.uuid}', true);
+    // Discovery alone must establish the radio link on both phones.
     await live.until(
       () =>
           app.mesh!.paths.containsKey(other.app.identity) &&
@@ -277,6 +285,40 @@ class _Phone {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+    'Android relay permission stays off after denial and saves after a successful retry',
+    () async {
+      const channel = MethodChannel('nearchat/nearby');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var denied = true;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'prepare');
+        expect(call.arguments, 'mesh');
+        if (denied) {
+          throw PlatformException(
+            code: 'permission',
+            message: 'Allow nearby devices',
+          );
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      SharedPreferences.setMockInitialValues({});
+      final app = _MobileApp(
+        await SharedPreferences.getInstance(),
+        transport: BluetoothRadio(useAndroidAdapter: true),
+      );
+      addTearDown(app.dispose);
+      await expectLater(app.allowRelay(), throwsA(isA<PlatformException>()));
+      expect(app.relayAllowed, isFalse);
+      await app.startMesh();
+      expect(app.mesh, isNull);
+      denied = false;
+      await app.allowRelay();
+      expect(app.relayAllowed, isTrue);
+    },
+  );
   test('Android retries a temporary unavailable GATT service', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -288,7 +330,10 @@ void main() {
           .setMockMethodCallHandler(channel, null),
     );
     final host = FakeHost()..serviceFailures = 1;
-    final radio = BluetoothRadio(createPeripheralManager: () => host);
+    final radio = BluetoothRadio(
+      useAndroidAdapter: true,
+      createPeripheralManager: () => host,
+    );
     await radio.start(true, (_, _) {}, (_) {}, (_) {});
     expect(host.serviceAttempts, 2);
     expect(host.advertising, isTrue);
@@ -306,7 +351,10 @@ void main() {
           .setMockMethodCallHandler(channel, null),
     );
     final host = FakeHost()..serviceFailures = 3;
-    final radio = BluetoothRadio(createPeripheralManager: () => host);
+    final radio = BluetoothRadio(
+      useAndroidAdapter: true,
+      createPeripheralManager: () => host,
+    );
     await expectLater(
       radio.start(true, (_, _) {}, (_) {}, (_) {}),
       throwsA(

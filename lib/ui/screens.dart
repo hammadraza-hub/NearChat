@@ -196,7 +196,7 @@ class BluetoothSetupScreen extends StatelessWidget {
             icon: Icons.bluetooth_rounded,
             title: 'Chat over Bluetooth',
             description:
-                'Keep both phones nearby with Bluetooth on and Bluetooth Chat open.',
+                'Keep Bluetooth on and the app open on each phone along the route.',
           ),
           const Card(
             child: Column(
@@ -208,9 +208,9 @@ class BluetoothSetupScreen extends StatelessWidget {
                 ),
                 ListTile(
                   leading: Icon(Icons.verified_user_outlined),
-                  title: Text('Hosts approve requests'),
+                  title: Text('Verify your chat partner'),
                   subtitle: Text(
-                    'Start a chat on one phone and tap Find a chat on the other.',
+                    'Open Nearby and compare safety codes with your chat partner.',
                   ),
                 ),
                 ListTile(
@@ -279,7 +279,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) s.beginAutoReconnect();
+      if (mounted) s.startMesh();
     });
   }
 
@@ -399,7 +399,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           leading: const Icon(Icons.bluetooth_connected),
                           title: Text(
                             s.mesh != null
-                                ? 'Mesh chat'
+                                ? 'Nearby chat'
                                 : s.current?.title ?? 'Bluetooth active',
                           ),
                           subtitle: s.meshAttention
@@ -441,7 +441,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           vertical: 4,
                         ),
                         leading: CircleAvatar(
-                          child: c.mesh
+                          child: s.usesRelay(c)
                               ? Icon(
                                   c.isGroup ? Icons.groups : Icons.lock_outline,
                                 )
@@ -645,8 +645,8 @@ class NearbyScreen extends StatelessWidget {
                     ? (s.scanning
                           ? 'Tap Join or keep looking for more chats.'
                           : 'Scan complete. Tap Join to request a chat.')
-                    : 'Keep both screens on. On the other phone, tap Start a chat.')
-              : 'On one phone tap Start a chat. On the other tap Find a chat.',
+                    : 'Keep both screens on. On the other phone, tap Host direct connection.')
+              : 'Start a chat to find people over Bluetooth.',
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 22),
@@ -679,7 +679,7 @@ class NearbyScreen extends StatelessWidget {
           ),
         ] else if (!s.active && !s.busy) ...[
           FilledButton.icon(
-            onPressed: () => s.start(hosting: true),
+            onPressed: s.startMesh,
             icon: const Icon(Icons.add),
             label: const Text('Start a chat'),
           ),
@@ -689,10 +689,16 @@ class NearbyScreen extends StatelessWidget {
             label: const Text('Find a chat'),
           ),
           OutlinedButton.icon(
-            onPressed: s.startMesh,
-            icon: const Icon(Icons.hub_outlined),
-            label: const Text('Mesh chat'),
+            onPressed: () => s.start(hosting: true),
+            icon: const Icon(Icons.bluetooth),
+            label: const Text('Host direct connection'),
           ),
+          if (s.reconnectTarget != null && s.autoReconnectEnabled)
+            OutlinedButton.icon(
+              onPressed: () => s.resumePreviousConnection(),
+              icon: const Icon(Icons.sync),
+              label: const Text('Reconnect previous direct chat'),
+            ),
           if (s.supportsPaired)
             OutlinedButton.icon(
               onPressed: () => showPaired(context),
@@ -706,7 +712,7 @@ class NearbyScreen extends StatelessWidget {
           ),
           const SizedBox(height: 20),
           const Text(
-            'Direct chats are not end-to-end encrypted. For verified multi-hop messaging, choose Mesh chat on every phone.',
+            'Start a chat for encrypted messages over direct or relay links. Legacy direct connections and paired phones require both phones in range.',
             textAlign: TextAlign.center,
           ),
         ] else if (s.active) ...[
@@ -878,10 +884,10 @@ class _ChatScreenState extends State<ChatScreen> {
                 trailing: const Icon(Icons.more_vert),
                 onTap: () => Navigator.pop(ctx, p),
               ),
-            if (s.current == c || (c.mesh && s.mesh != null))
+            if (s.current == c || (s.usesRelay(c) && s.mesh != null))
               OutlinedButton(
                 onPressed: () => Navigator.pop(ctx, 'stop'),
-                child: Text(c.mesh ? 'Disconnect mesh' : 'Disconnect'),
+                child: const Text('Disconnect'),
               )
             else
               TextButton(
@@ -935,8 +941,8 @@ class _ChatScreenState extends State<ChatScreen> {
                     ? 'User blocked'
                     : c.demo
                     ? 'Local preview · Not connected'
-                    : c.mesh
-                    ? (online ? 'Verified mesh · Encrypted' : 'Mesh · Offline')
+                    : s.usesRelay(c)
+                    ? (online ? 'Verified · Encrypted' : 'Offline')
                     : online
                     ? 'Connected via Bluetooth'
                     : 'Disconnected',
@@ -975,7 +981,9 @@ class _ChatScreenState extends State<ChatScreen> {
               if (s.meshAttention)
                 TextButton(
                   onPressed: () => Navigator.pop(context),
-                  child: const Text('Review mesh requests in Nearby'),
+                  child: const Text(
+                    'Review safety codes and invitations in Nearby',
+                  ),
                 ),
               if (s.requests.isNotEmpty)
                 TextButton(
@@ -1115,13 +1123,13 @@ class _ChatScreenState extends State<ChatScreen> {
                     ],
                   ),
                 ),
-              if (!online)
+              if (!online && !s.canQueueText(c))
                 ListTile(
                   title: Text(
                     blocked
                         ? 'Unblock the user to send messages.'
-                        : c.mesh
-                        ? 'Open Mesh chat in Nearby and verify all participants.'
+                        : s.usesRelay(c)
+                        ? 'Open Nearby and verify your chat partner.'
                         : 'Reconnect from Nearby to send messages.',
                   ),
                   trailing: TextButton(
@@ -1134,7 +1142,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   padding: const EdgeInsets.all(12),
                   child: Row(
                     children: [
-                      MediaButton(state: s, chat: c),
+                      if (online) MediaButton(state: s, chat: c),
                       Expanded(
                         child: TextField(
                           controller: input,
@@ -1144,13 +1152,13 @@ class _ChatScreenState extends State<ChatScreen> {
                           textInputAction: TextInputAction.send,
                           onSubmitted: (_) => send(),
                           decoration: InputDecoration(
-                            hintText: 'Message',
+                            hintText: online
+                                ? 'Message'
+                                : 'Message when reachable',
                             counterText: '',
-                            suffixIcon: MediaButton(
-                              state: s,
-                              chat: c,
-                              camera: true,
-                            ),
+                            suffixIcon: !online
+                                ? null
+                                : MediaButton(state: s, chat: c, camera: true),
                           ),
                         ),
                       ),
@@ -1158,7 +1166,9 @@ class _ChatScreenState extends State<ChatScreen> {
                       ValueListenableBuilder<TextEditingValue>(
                         valueListenable: input,
                         builder: (_, v, _) => v.text.trim().isEmpty
-                            ? MediaButton(state: s, chat: c, mic: true)
+                            ? (online
+                                  ? MediaButton(state: s, chat: c, mic: true)
+                                  : const SizedBox.shrink())
                             : IconButton.filled(
                                 tooltip: c.demo
                                     ? 'Add preview message'
@@ -1347,6 +1357,16 @@ class SettingsScreen extends StatelessWidget {
           onTap: () => edit(context),
         ),
       ),
+      if (!state.demo)
+        ListTile(
+          leading: const Icon(Icons.bluetooth_connected),
+          title: const Text('Relay permission'),
+          subtitle: const Text('Allowed on this phone'),
+          trailing: TextButton(
+            onPressed: state.revokeRelay,
+            child: const Text('Withdraw'),
+          ),
+        ),
       SwitchListTile(
         title: const Text('Dark mode'),
         value: state.darkMode,

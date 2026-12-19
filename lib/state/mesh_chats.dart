@@ -1,8 +1,55 @@
 part of 'app_state.dart';
 
 extension MeshChats on AppState {
+  bool get relayAllowed =>
+      preferences.getBool('bluetooth.relayAllowed') == true;
+
+  Future<void> allowRelay() async {
+    if (radio case final BluetoothRadio transport when !demo) {
+      await transport.requestRelayAccess();
+    }
+    if (!await preferences.setBool('bluetooth.relayAllowed', true)) {
+      throw StateError('Could not save relay permission. Try again.');
+    }
+    _refresh();
+  }
+
+  Future<void> revokeRelay() async {
+    if (!await preferences.setBool('bluetooth.relayAllowed', false)) {
+      _issue('Could not save relay permission. Try again.');
+      return;
+    }
+    await stop();
+    _refresh();
+  }
+
+  Conversation? privateChatFor(String peer) =>
+      _conversations
+          .where((c) => c.id == 'dm-$peer' && !c.demo && !c.isGroup)
+          .firstOrNull ??
+      _conversations
+          .where((c) => c.id == 'mesh-dm-$peer' && c.mesh)
+          .firstOrNull;
+
+  bool usesRelay(Conversation c) {
+    if (c.isGroup || c.demo || c.members.length != 1 || _mesh == null) {
+      return c.mesh;
+    }
+    return privateChatFor(c.members.single.id) == c;
+  }
+
+  bool canQueueText(Conversation c) =>
+      relayAllowed &&
+      _mesh != null &&
+      !c.isGroup &&
+      !c.demo &&
+      c.members.length == 1 &&
+      usesRelay(c) &&
+      _conversations.contains(c) &&
+      !isBlocked(c.members.single.id);
+
   bool online(Conversation chat) {
-    if (!chat.mesh) return chat.demo || current == chat;
+    if (!usesRelay(chat)) return chat.demo || current == chat;
     final session = _mesh;
     return active &&
         session != null &&
@@ -22,11 +69,19 @@ extension MeshChats on AppState {
           _mesh!.codes.isNotEmpty ||
           _invites.isNotEmpty);
 
-  double? receivingFor(Conversation c) =>
-      c.mesh ? (_mesh == null ? null : _meshMedia.progressFor(c)) : receiving;
+  double? receivingFor(Conversation c) => usesRelay(c)
+      ? (_mesh == null ? null : _meshMedia.progressFor(c))
+      : receiving;
+
+  void _retryRelayLater() {
+    _relayRetry?.cancel();
+    if (_disposed || !relayAllowed || active || busy) return;
+    _relayRetry = Timer(const Duration(seconds: 15), startMesh);
+  }
 
   Future<void> startMesh() async {
-    if (_disposed || active || busy || demo) return;
+    if (!relayAllowed || _disposed || active || busy || demo) return;
+    _relayRetry?.cancel();
     _reconnectTimer?.cancel();
     _reconnectEpoch++;
     _autoAttempt = host = paired = false;
@@ -36,6 +91,12 @@ extension MeshChats on AppState {
     bool live() => !_disposed && _mesh == session;
     void problem(String message) {
       if (live()) _issue(message);
+    }
+
+    Future<void> radioStopped(String message) async {
+      if (!live()) return;
+      await stop(message);
+      _retryRelayLater();
     }
 
     session = LiveMesh(
@@ -52,7 +113,7 @@ extension MeshChats on AppState {
         _refresh();
       },
       onRadioOff: () {
-        if (live()) unawaited(stop('Bluetooth turned off.'));
+        unawaited(radioStopped('Bluetooth turned off.'));
       },
       onOffline: (id) {
         if (live()) _peerGone(id);
@@ -65,10 +126,11 @@ extension MeshChats on AppState {
       },
     );
     if (radio case final BluetoothRadio transport) {
-      transport.paired = transport.automatic = transport.backgroundScan = false;
+      transport.paired = transport.backgroundScan = false;
+      transport.automatic = true;
       transport.onScanFinished = null;
       transport.onFailure = (message) {
-        if (live()) unawaited(stop(message));
+        unawaited(radioStopped(message));
       };
     }
     _mesh = session;
@@ -119,6 +181,7 @@ extension MeshChats on AppState {
       },
     );
     _refresh();
+    var retry = false;
     try {
       await session.start();
       if (live()) active = true;
@@ -126,15 +189,22 @@ extension MeshChats on AppState {
       if (live()) {
         _detachMesh();
         nearby.clear();
+        if (e is PlatformException && e.code == 'permission' ||
+            e is StateError && e.message.startsWith('Allow Bluetooth')) {
+          await preferences.setBool('bluetooth.relayAllowed', false);
+        } else {
+          retry = true;
+        }
         error = switch (e) {
           StateError() => e.message,
           PlatformException() =>
             e.message ?? 'Check Nearby devices permissions.',
-          _ => 'Could not start mesh. Check Bluetooth and try again.',
+          _ => 'Could not start nearby chat. Check Bluetooth and try again.',
         };
       }
     } finally {
       if (_mesh == session || _mesh == null && !active) busy = false;
+      if (retry) _retryRelayLater();
       _refresh();
     }
   }
@@ -142,6 +212,7 @@ extension MeshChats on AppState {
   LiveMesh? _detachMesh() {
     final session = _mesh;
     if (session == null) return null;
+    final routed = _conversations.where(usesRelay).toList();
     _mesh = null;
     _meshMedia.clear();
     _meshText.clear();
@@ -152,7 +223,7 @@ extension MeshChats on AppState {
       if (!gate.isCompleted) gate.complete(false);
     }
     _windows.clear();
-    for (final c in _conversations.where((c) => c.mesh)) {
+    for (final c in routed) {
       for (final m in c.messages.where(
         (m) => m.isMine && _pending.containsKey(m.id),
       )) {
@@ -171,22 +242,37 @@ extension MeshChats on AppState {
     for (final e in _windows.entries.toList()) {
       if (e.key.$1 == id && !e.value.isCompleted) e.value.complete(false);
     }
-    for (final chat in _conversations.where((c) => c.mesh)) {
+    for (final chat in _conversations.where(usesRelay)) {
       for (final m in chat.messages.where(
         (m) => m.isMine && (_pending[m.id]?.contains(id) ?? false),
       )) {
-        _failDelivery(m);
+        if (m.attachment == null && canQueueText(chat)) {
+          _pending.remove(m.id);
+          _deadlines.remove(m.id)?.cancel();
+          m.status = MessageStatus.queued;
+          _save();
+        } else {
+          _failDelivery(m);
+        }
       }
     }
   }
 
   void _verifiedPeer(Peer p) {
-    _chat('mesh-dm-${p.id}', p.name, [p], mesh: true);
+    privateChatFor(p.id) ?? _chat('mesh-dm-${p.id}', p.name, [p], mesh: true);
     for (final c in _conversations.where(
-      (c) => c.mesh && c.members.any((m) => m.id == p.id),
+      (c) => usesRelay(c) && c.members.any((m) => m.id == p.id),
     )) {
       if (c.isGroup) _announce(c, p.id);
       _syncMeshReads(c, p.id);
+      if (canQueueText(c)) {
+        for (final m
+            in c.messages
+                .where((m) => m.isMine && m.status == MessageStatus.queued)
+                .toList()) {
+          _dispatchMesh(c, m, null);
+        }
+      }
     }
   }
 
@@ -200,7 +286,9 @@ extension MeshChats on AppState {
 
   Conversation? _lookupMesh(String? group, String origin) {
     final id = group ?? 'mesh-dm-$origin';
-    final chat = _conversations.where((c) => c.mesh && c.id == id).firstOrNull;
+    final chat = group == null
+        ? privateChatFor(origin)
+        : _conversations.where((c) => c.mesh && c.id == id).firstOrNull;
     if (chat == null ||
         _mesh?.verified(origin) != true ||
         !chat.members.any((p) => p.id == origin) ||
@@ -454,7 +542,7 @@ extension MeshChats on AppState {
   }
 
   void _sendMesh(Conversation c, String body, ChatMessage? retry) {
-    if (!online(c)) {
+    if (!online(c) && (!canQueueText(c) || retry?.attachment != null)) {
       throw StateError('Reconnect and verify everyone before sending.');
     }
     if (retry != null &&
@@ -481,6 +569,16 @@ extension MeshChats on AppState {
           isMine: true,
           targets: c.members.map((p) => p.id),
         );
+    if (!online(c)) {
+      m.status = MessageStatus.queued;
+      if (!c.messages.contains(m)) {
+        _push(c, m);
+      } else {
+        _save();
+        _refresh();
+      }
+      return;
+    }
     _dispatchMesh(c, m, null);
   }
 

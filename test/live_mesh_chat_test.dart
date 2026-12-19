@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/domain/chat.dart';
 import 'package:nearchat/domain/media.dart';
+import 'package:nearchat/services/chat_transport.dart' show Receive;
 import 'package:nearchat/services/frames.dart';
 import 'package:nearchat/state/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,6 +13,18 @@ import 'offline_test.dart' show Memory;
 import 'receipts_test.dart' show MemoryVault;
 
 class _Radio extends FakeRadio {
+  late void Function(Peer peer) advertise;
+  @override
+  Future<void> start(
+    bool host,
+    Receive onPacket,
+    void Function(Peer) found,
+    void Function(String) onLost,
+  ) async {
+    advertise = found;
+    await super.start(host, onPacket, found, onLost);
+  }
+
   bool pause = false;
   final held = <(String, Packet)>[];
   @override
@@ -33,11 +46,11 @@ class _Radio extends FakeRadio {
   }
 }
 
-Future<void> until(bool Function() condition) async {
-  for (var i = 0; i < 200 && !condition(); i++) {
+Future<void> until(bool Function() condition, {String? reason}) async {
+  for (var i = 0; i < 1000 && !condition(); i++) {
     await Future<void>.delayed(const Duration(milliseconds: 5));
   }
-  expect(condition(), isTrue);
+  expect(condition(), isTrue, reason: reason);
 }
 
 Future<void> verify(AppState a, AppState b) async {
@@ -45,6 +58,7 @@ Future<void> verify(AppState a, AppState b) async {
   await until(
     () =>
         a.mesh!.codes[b.identity] != null && b.mesh!.codes[a.identity] != null,
+    reason: 'Both endpoints must have a safety code',
   );
   final first = a.mesh!.codes[b.identity]!, second = b.mesh!.codes[a.identity]!;
   expect(first.safetyCode, second.safetyCode);
@@ -58,16 +72,14 @@ Future<void> verify(AppState a, AppState b) async {
   b.mesh!.confirm(a.identity, second, first.safetyCode);
   await until(
     () => a.mesh!.verified(b.identity) && b.mesh!.verified(a.identity),
+    reason: 'Both endpoints must have confirmed the session',
   );
 }
 
 Future<void> link(AppState a, AppState b, String id) async {
   await a.mesh!.join(id);
-  expect(a.mesh!.requests[id]?.id, b.identity);
-  expect(b.mesh!.requests[id]?.id, a.identity);
-  a.mesh!.answer(id, true);
-  expect(a.mesh!.paths.containsKey(b.identity), isFalse);
-  b.mesh!.answer(id, true);
+  expect(a.mesh!.requests, isEmpty);
+  expect(b.mesh!.requests, isEmpty);
   await until(
     () =>
         a.mesh!.paths.containsKey(b.identity) &&
@@ -95,6 +107,7 @@ void main() {
     Future<AppState> phone(String name, FakeRadio radio) async {
       SharedPreferences.setMockInitialValues({
         'profile.name': name,
+        'bluetooth.relayAllowed': true,
         'legal.acceptedTermsVersion': 1,
       });
       final app = AppState(
@@ -111,12 +124,13 @@ void main() {
     a = await phone('Alice', ra);
     b = await phone('Bob', rb);
     c = await phone('Carol', rc);
-    await link(a, b, 'ab');
-    await link(b, c, 'bc');
+    ra.advertise(const Peer('ab', 'Nearby phone'));
+    rb.advertise(const Peer('bc', 'Nearby phone'));
     await until(
       () =>
           a.mesh!.paths[c.identity] != null &&
           c.mesh!.paths[a.identity] != null,
+      reason: 'Both endpoints must discover the route through the relay',
     );
     expect(a.mesh!.paths[c.identity]!.hops, [b.identity, c.identity]);
     await verify(a, c);
@@ -128,6 +142,35 @@ void main() {
       app.dispose();
     }
   });
+
+  test(
+    'the same private chat moves from a direct link to a relay and drains queued text',
+    () async {
+      ra.peers['ac'] = rc;
+      rc.peers['ac'] = ra;
+      await link(c, a, 'ac');
+      final chat = a.privateChatFor(c.identity)!;
+      await until(
+        () => a.mesh!.paths[c.identity]?.hops.length == 1 && a.online(chat),
+      );
+      rb.lost('bc');
+      rc.lost('bc');
+      ra.lost('ac');
+      rc.lost('ac');
+      await until(() => !a.online(chat));
+      a.send(chat, 'when the route returns');
+      expect(chat.messages.single.status, MessageStatus.queued);
+      await link(b, c, 'bc');
+      await until(() => chat.messages.single.status == MessageStatus.delivered);
+      expect(a.mesh!.paths[c.identity]!.hops, [b.identity, c.identity]);
+      expect(a.conversations.single, same(chat));
+      expect(
+        c.conversations.single.messages.single.text,
+        'when the route returns',
+      );
+      expect(b.conversations, isEmpty);
+    },
+  );
 
   test(
     'AppState sends private chat and media through a relay, waits for actual receipts and restores history',
@@ -173,7 +216,8 @@ void main() {
       );
       await c.stop();
       await until(() => !a.online(from));
-      expect(() => a.send(from, 'offline'), throwsStateError);
+      a.send(from, 'offline');
+      expect(from.messages.last.status, MessageStatus.queued);
       final restored = AppState(
         c.preferences,
         transport: _Radio(),
@@ -240,7 +284,7 @@ void main() {
   );
 
   test(
-    'mid-file route loss fails immediately, requires new codes, retry does not duplicate',
+    'mid-file route loss fails immediately, resumes the verified session, retry does not duplicate',
     () async {
       final from = a.conversations.single;
       rc.pause = true;
@@ -264,8 +308,7 @@ void main() {
       rc.pause = false;
       await link(b, c, 'bc');
       await until(() => a.mesh!.paths.containsKey(c.identity));
-      expect(a.online(from), isFalse);
-      await verify(a, c);
+      await until(() => a.online(from) && c.online(c.conversations.single));
       expect(c.conversations.single.messages, isEmpty);
       a.send(from, 'Photo', retry: from.messages.single);
       await until(() => from.messages.single.status == MessageStatus.delivered);

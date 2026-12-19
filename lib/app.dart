@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'state/app_state.dart';
 import 'ui/screens.dart';
+import 'ui/relay_permission_screen.dart';
 import 'ui/splash.dart';
 import 'ui/terms_screen.dart';
 import 'config/legal_links.dart';
@@ -14,6 +15,7 @@ class NearChatApp extends StatelessWidget {
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: state,
     builder: (context, _) => MaterialApp(
+      key: ValueKey(state.demo || state.relayAllowed),
       title: 'Bluetooth Chat',
       debugShowCheckedModeBanner: false,
       themeMode: state.darkMode ? ThemeMode.dark : ThemeMode.light,
@@ -51,7 +53,9 @@ class NearChatApp extends StatelessWidget {
         },
       ),
       home: state.preferences.getInt(acceptedTermsKey) == currentTermsVersion
-          ? EntryScreen(state: state)
+          ? (state.relayAllowed || state.demo
+                ? EntryScreen(state: state)
+                : RelayPermissionScreen(state: state))
           : TermsScreen(
               onAccept: () async {
                 if (!await state.preferences.setInt(
