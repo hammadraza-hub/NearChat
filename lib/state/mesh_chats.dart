@@ -38,16 +38,6 @@ extension MeshChats on AppState {
     return privateChatFor(c.members.single.id) == c;
   }
 
-  bool canQueueText(Conversation c) =>
-      relayAllowed &&
-      _mesh != null &&
-      !c.isGroup &&
-      !c.demo &&
-      c.members.length == 1 &&
-      usesRelay(c) &&
-      _conversations.contains(c) &&
-      !isBlocked(c.members.single.id);
-
   bool online(Conversation chat) {
     if (!usesRelay(chat)) return chat.demo || current == chat;
     final session = _mesh;
@@ -227,7 +217,7 @@ extension MeshChats on AppState {
       for (final m in c.messages.where(
         (m) => m.isMine && _pending.containsKey(m.id),
       )) {
-        m.status = MessageStatus.failed;
+        _interruptDelivery(c, m);
       }
     }
     if (!_disposed) _save();
@@ -246,14 +236,8 @@ extension MeshChats on AppState {
       for (final m in chat.messages.where(
         (m) => m.isMine && (_pending[m.id]?.contains(id) ?? false),
       )) {
-        if (m.attachment == null && canQueueText(chat)) {
-          _pending.remove(m.id);
-          _deadlines.remove(m.id)?.cancel();
-          m.status = MessageStatus.queued;
-          _save();
-        } else {
-          _failDelivery(m);
-        }
+        _interruptDelivery(chat, m);
+        _save();
       }
     }
   }
@@ -265,14 +249,7 @@ extension MeshChats on AppState {
     )) {
       if (c.isGroup) _announce(c, p.id);
       _syncMeshReads(c, p.id);
-      if (canQueueText(c)) {
-        for (final m
-            in c.messages
-                .where((m) => m.isMine && m.status == MessageStatus.queued)
-                .toList()) {
-          _dispatchMesh(c, m, null);
-        }
-      }
+      _flushQueuedText(c);
     }
   }
 
@@ -542,7 +519,7 @@ extension MeshChats on AppState {
   }
 
   void _sendMesh(Conversation c, String body, ChatMessage? retry) {
-    if (!online(c) && (!canQueueText(c) || retry?.attachment != null)) {
+    if (!online(c)) {
       throw StateError('Reconnect and verify everyone before sending.');
     }
     if (retry != null &&
@@ -569,16 +546,6 @@ extension MeshChats on AppState {
           isMine: true,
           targets: c.members.map((p) => p.id),
         );
-    if (!online(c)) {
-      m.status = MessageStatus.queued;
-      if (!c.messages.contains(m)) {
-        _push(c, m);
-      } else {
-        _save();
-        _refresh();
-      }
-      return;
-    }
     _dispatchMesh(c, m, null);
   }
 
@@ -623,6 +590,7 @@ extension MeshChats on AppState {
   void _dispatchMesh(Conversation c, ChatMessage m, Uint8List? bytes) {
     final attempt = m.targets.difference(m.confirmed);
     if (attempt.isEmpty) return;
+    m.allowDirectDelivery = false;
     _pending[m.id] = attempt;
     m.status = MessageStatus.pending;
     m.progress = 0;

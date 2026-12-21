@@ -6,6 +6,7 @@ import 'ui/splash.dart';
 import 'ui/terms_screen.dart';
 import 'config/legal_links.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
 
 class NearChatApp extends StatelessWidget {
   const NearChatApp({super.key, required this.state});
@@ -77,6 +78,12 @@ class NearChatApp extends StatelessWidget {
     );
     return ThemeData(
       useMaterial3: true,
+      fontFamily: switch (defaultTargetPlatform) {
+        TargetPlatform.android => 'sans-serif',
+        TargetPlatform.iOS || TargetPlatform.macOS => '.SF UI Text',
+        TargetPlatform.windows => 'Segoe UI',
+        _ => null,
+      },
       colorScheme: scheme,
       scaffoldBackgroundColor: brightness == Brightness.light
           ? const Color(0xFFF7F9FD)

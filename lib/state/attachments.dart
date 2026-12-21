@@ -10,8 +10,13 @@ extension ChatMedia on AppState {
     _incoming.remove(link);
     _queues.remove(link);
     _binaryMedia.remove(link);
-    for (final message in current?.messages ?? <ChatMessage>[]) {
-      if (_pending[message.id]?.contains(link) ?? false) _failDelivery(message);
+    final chat = current;
+    if (chat == null) return;
+    for (final message in chat.messages) {
+      if (_pending[message.id]?.contains(link) ?? false) {
+        _interruptDelivery(chat, message);
+        _save();
+      }
     }
   }
 

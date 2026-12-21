@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/app.dart';
@@ -90,7 +91,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Chat'));
       await tester.pumpAndSettle();
-      expect(find.text('Verified · Encrypted'), findsOneWidget);
+      expect(find.text('Online'), findsOneWidget);
+      expect(a.conversations.single.lastSeen, isNotNull);
       await tester.enterText(find.byType(TextField), 'from the composer');
       await tester.pump();
       await tester.tap(find.byTooltip('Send'));
@@ -105,9 +107,21 @@ void main() {
         a.conversations.single.messages.single.status,
         MessageStatus.delivered,
       );
-      await tester.pageBack();
+      await tester.enterText(find.byType(TextField), 'after the link drops');
+      await a.stop();
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Disconnect'));
+      expect(find.textContaining('Last seen today at'), findsOneWidget);
+      expect(find.text('after the link drops'), findsOneWidget);
+      await tester.tap(find.byTooltip('Send'));
+      await tester.pumpAndSettle();
+      expect(find.text('Queued'), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget);
+      expect(a.conversations.single.messages.last.status, MessageStatus.queued);
+      final restored = Conversation.from(jsonDecode(a.snapshot).single as Map);
+      expect(restored.lastSeen!.millisecondsSinceEpoch,
+          a.conversations.single.lastSeen!.millisecondsSinceEpoch);
+      expect(b.conversations.single.messages, hasLength(1));
+      await tester.pageBack();
       await tester.pumpAndSettle();
       expect(a.mesh, isNull);
       expect(find.text('Find a chat'), findsOneWidget);

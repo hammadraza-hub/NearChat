@@ -845,6 +845,24 @@ class _ChatScreenState extends State<ChatScreen> {
   final input = TextEditingController();
   Conversation get c => widget.chat;
   AppState get s => widget.state;
+  String presenceLabel(BuildContext context, bool online, bool blocked) {
+    if (blocked) return 'User blocked';
+    if (c.demo) return 'Local preview · Not connected';
+    if (c.isGroup) return online ? 'Everyone connected' : 'Waiting for members';
+    if (online) return 'Online';
+    final seen = c.lastSeen?.toLocal();
+    if (seen == null) return 'Offline';
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final date = DateTime(seen.year, seen.month, seen.day);
+    final time = TimeOfDay.fromDateTime(seen).format(context);
+    if (date == today) return 'Last seen today at $time';
+    if (date == DateTime(now.year, now.month, now.day - 1)) {
+      return 'Last seen yesterday at $time';
+    }
+    return 'Last seen ${MaterialLocalizations.of(context).formatShortDate(seen)} at $time';
+  }
+
   @override
   void dispose() {
     input.dispose();
@@ -936,22 +954,18 @@ class _ChatScreenState extends State<ChatScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(c.title, overflow: TextOverflow.ellipsis),
-              Text(
-                blocked
-                    ? 'User blocked'
-                    : c.demo
-                    ? 'Local preview · Not connected'
-                    : s.usesRelay(c)
-                    ? (online ? 'Verified · Encrypted' : 'Offline')
-                    : online
-                    ? 'Connected via Bluetooth'
-                    : 'Disconnected',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w400,
-                  color: Color(0xFFE4F5FF),
+              Tooltip(
+                message:
+                    'Last seen shows when this phone last observed the contact connected.',
+                child: Text(
+                  presenceLabel(context, online, blocked),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w400,
+                    color: Color(0xFFE4F5FF),
+                  ),
                 ),
               ),
             ],
@@ -1065,6 +1079,14 @@ class _ChatScreenState extends State<ChatScreen> {
                                     crossAxisAlignment:
                                         WrapCrossAlignment.center,
                                     children: [
+                                      if (m.status == MessageStatus.queued)
+                                        Text(
+                                          'Queued',
+                                          style: TextStyle(
+                                            color: ink,
+                                            fontSize: 11,
+                                          ),
+                                        ),
                                       if (m.isMine &&
                                           m.attachment != null &&
                                           m.status == MessageStatus.pending)
@@ -1142,7 +1164,10 @@ class _ChatScreenState extends State<ChatScreen> {
                   padding: const EdgeInsets.all(12),
                   child: Row(
                     children: [
-                      if (online) MediaButton(state: s, chat: c),
+                      if (online)
+                        MediaButton(state: s, chat: c)
+                      else
+                        const SizedBox.shrink(),
                       Expanded(
                         child: TextField(
                           controller: input,
@@ -1154,7 +1179,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           decoration: InputDecoration(
                             hintText: online
                                 ? 'Message'
-                                : 'Message when reachable',
+                                : 'Send when connected',
                             counterText: '',
                             suffixIcon: !online
                                 ? null

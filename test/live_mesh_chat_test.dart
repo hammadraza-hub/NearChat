@@ -173,6 +173,45 @@ void main() {
   );
 
   test(
+    'text sent after a full disconnect survives restart and waits for verification',
+    () async {
+      final chat = c.conversations.single;
+      await c.stop();
+      c.send(chat, 'saved offline');
+      c.send(chat, 'also saved offline');
+      await until(() => history.data?.contains('also saved offline') == true);
+      final prefs = c.preferences;
+      c.dispose();
+      c = AppState(prefs, transport: rc, history: history, mediaVault: vault);
+      await c.load();
+      final restored = c.conversations.single;
+      expect(
+        restored.messages.map((m) => m.status),
+        everyElement(MessageStatus.queued),
+      );
+      await a.stop();
+      await b.stop();
+      await a.startMesh();
+      await b.startMesh();
+      await c.startMesh();
+      await link(a, b, 'ab');
+      await link(b, c, 'bc');
+      await until(() => a.mesh!.paths.containsKey(c.identity));
+      expect(a.conversations.single.messages, isEmpty);
+      await verify(a, c);
+      await until(
+        () =>
+            restored.messages.every((m) => m.status == MessageStatus.delivered),
+      );
+      expect(a.conversations.single.messages.map((m) => m.text), [
+        'saved offline',
+        'also saved offline',
+      ]);
+      expect(b.conversations, isEmpty);
+    },
+  );
+
+  test(
     'AppState sends private chat and media through a relay, waits for actual receipts and restores history',
     () async {
       final from = a.conversations.single, to = c.conversations.single;

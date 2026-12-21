@@ -185,6 +185,34 @@ class AppState extends ChangeNotifier {
   final _pending = <String, Set<String>>{};
   final _deadlines = <String, Timer>{};
   Future<void> _saving = Future.value();
+  final _onlineChats = <String>{};
+
+  @override
+  void notifyListeners() {
+    final now = DateTime.now();
+    var changed = false;
+    for (final chat in _conversations.where((c) => !c.demo && !c.isGroup)) {
+      final connectedNow =
+          online(chat) && !chat.members.any((peer) => isBlocked(peer.id));
+      final wasOnline = _onlineChats.contains(chat.id);
+      if (connectedNow) {
+        _onlineChats.add(chat.id);
+      } else {
+        _onlineChats.remove(chat.id);
+      }
+      if ((connectedNow &&
+              (!wasOnline ||
+                  chat.lastSeen == null ||
+                  now.difference(chat.lastSeen!).inSeconds >= 30)) ||
+          (!connectedNow && wasOnline)) {
+        chat.lastSeen = now;
+        changed = true;
+      }
+    }
+    if (changed) unawaited(_save());
+    super.notifyListeners();
+  }
+
   String get snapshot => jsonEncode(_conversations);
   Future<void> load() async {
     await preferences.setString('identity', identity);
@@ -621,6 +649,7 @@ class AppState extends ChangeNotifier {
         ],
       });
     }
+    _flushQueuedText(current!);
     _save();
   }
 
@@ -681,7 +710,7 @@ class AppState extends ChangeNotifier {
         if (m.status == MessageStatus.pending ||
             m.status == MessageStatus.sent ||
             m.status == MessageStatus.receivedByHost) {
-          m.status = MessageStatus.failed;
+          _interruptDelivery(currentChat, m);
         }
       }
       _save();
@@ -801,6 +830,7 @@ class AppState extends ChangeNotifier {
             _onReconnected(owner);
           }
           _syncReadReceipts(link);
+          _flushQueuedText(current!);
           notifyListeners();
           return;
         }
@@ -864,7 +894,63 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  bool canQueueText(Conversation chat) =>
+      !_disposed &&
+      !chat.isGroup &&
+      !chat.demo &&
+      chat.members.length == 1 &&
+      _conversations.contains(chat) &&
+      !isBlocked(chat.members.single.id);
+
+  void _interruptDelivery(Conversation chat, ChatMessage message) {
+    _pending.remove(message.id);
+    _deadlines.remove(message.id)?.cancel();
+    message.status = message.attachment == null && canQueueText(chat)
+        ? MessageStatus.queued
+        : MessageStatus.failed;
+  }
+
+  void _flushQueuedText(Conversation chat) {
+    if (!canQueueText(chat) || !online(chat)) return;
+    final peerId = chat.members.single.id;
+    final routed = usesRelay(chat);
+    for (final message in chat.messages.toList()) {
+      if (message.status != MessageStatus.queued ||
+          !message.isMine ||
+          message.attachment != null ||
+          message.targets.length != 1 ||
+          !message.targets.contains(peerId)) {
+        continue;
+      }
+      if (routed) {
+        _dispatchMesh(chat, message, null);
+      } else if (message.allowDirectDelivery) {
+        _dispatchDirectText(chat, message, retry: true);
+      }
+    }
+  }
+
   void send(Conversation chat, String body, {ChatMessage? retry}) {
+    if (retry == null && !online(chat) && canQueueText(chat)) {
+      final text = body.trim();
+      if (text.isEmpty) return;
+      if (text.characters.length > 1000) {
+        throw ArgumentError('Maximum 1000 characters.');
+      }
+      _push(
+        chat,
+        ChatMessage(
+          id: freshId(),
+          text: text,
+          sentAt: DateTime.now(),
+          isMine: true,
+          targets: [chat.members.single.id],
+          status: MessageStatus.queued,
+          allowDirectDelivery: !usesRelay(chat),
+        ),
+      );
+      return;
+    }
     if (usesRelay(chat)) {
       _sendMesh(chat, body, retry);
       return;
@@ -900,15 +986,24 @@ class AppState extends ChangeNotifier {
           sentAt: DateTime.now(),
           isMine: true,
         );
+    _dispatchDirectText(chat, message, retry: retry != null);
+  }
+
+  void _dispatchDirectText(
+    Conversation chat,
+    ChatMessage message, {
+    required bool retry,
+  }) {
+    message.allowDirectDelivery = !chat.isGroup;
     message.status = MessageStatus.pending;
-    if (retry == null) {
+    if (!retry) {
       _push(chat, message);
     } else {
       notifyListeners();
     }
     final targets = _beginDelivery(
       message,
-      includeConfirmed: retry != null && chat.isGroup && !host,
+      includeConfirmed: retry && chat.isGroup && !host,
     );
     if (targets.isEmpty) return;
     final attempt = _pending[message.id];
@@ -919,7 +1014,7 @@ class AppState extends ChangeNotifier {
             't': 'msg',
             'id': message.id,
             'author': name,
-            'text': text,
+            'text': message.text,
           }),
       ]).then<void>(
         (_) {

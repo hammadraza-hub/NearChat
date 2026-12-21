@@ -40,6 +40,7 @@ class ChatMessage {
     Iterable<String> targets = const [],
     this.seenHere = false,
     this.reportDue = false,
+    this.allowDirectDelivery = false,
     this.status = MessageStatus.localPreview,
   }) : targets = targets.toSet();
   // Stable phone IDs survive a reconnect, unlike Bluetooth link handles.
@@ -48,6 +49,8 @@ class ChatMessage {
   final confirmed = <String>{};
   final readers = <String>{};
   bool seenHere, reportDue;
+  // A queued encrypted message must never fall back to a legacy plaintext link.
+  bool allowDirectDelivery;
   final Attachment? attachment;
   double progress = 0;
   final String id, text, author;
@@ -67,6 +70,7 @@ class ChatMessage {
     if (readers.isNotEmpty) 'readers': readers.toList(),
     if (!isMine) 'seenHere': seenHere,
     if (reportDue) 'reportDue': true,
+    if (allowDirectDelivery) 'allowDirectDelivery': true,
     if (attachment != null) 'attachment': attachment!.toJson(),
   };
   factory ChatMessage.from(Map m) =>
@@ -77,6 +81,7 @@ class ChatMessage {
           targets: (m['targets'] as List?)?.cast<String>() ?? const [],
           seenHere: m['seenHere'] ?? false,
           reportDue: m['reportDue'] ?? false,
+          allowDirectDelivery: m['allowDirectDelivery'] == true,
           attachment: m['attachment'] == null
               ? null
               : Attachment.from(m['attachment']),
@@ -104,11 +109,13 @@ class Conversation {
     this.isGroup = false,
     this.demo = false,
     this.mesh = false,
+    this.lastSeen,
   });
   final String id;
   String title;
   final List<Peer> members;
   final bool isGroup, demo, mesh;
+  DateTime? lastSeen;
   int unread = 0;
   final List<ChatMessage> messages = [];
   Map<String, dynamic> toJson() => {
@@ -118,6 +125,7 @@ class Conversation {
     'group': isGroup,
     'demo': demo,
     if (mesh) 'mesh': true,
+    if (lastSeen != null) 'lastSeen': lastSeen!.millisecondsSinceEpoch,
     'unread': unread,
     'messages': messages,
   };
@@ -129,6 +137,9 @@ class Conversation {
           isGroup: m['group'],
           demo: m['demo'],
           mesh: m['mesh'] == true,
+          lastSeen: m['lastSeen'] is int
+              ? DateTime.fromMillisecondsSinceEpoch(m['lastSeen'])
+              : null,
         )
         ..unread = m['unread']
         ..messages.addAll([

@@ -176,9 +176,17 @@ void main() {
       expect(guest.reconnectTarget?.peer.id, host.identity);
       expect(host.reconnectTarget?.key, guest.reconnectTarget?.key);
 
+      final hostChat = host.current!, guestChat = guest.current!;
+      expect(hostChat.lastSeen, isNotNull);
+      expect(guestChat.lastSeen, isNotNull);
       hostRadio.lost('guest');
       guestRadio.lost('host');
       await tester.pump();
+      guest.send(guestChat, 'first queued text');
+      guest.send(guestChat, 'second queued text');
+      host.send(hostChat, 'queued reply');
+      expect(guestChat.messages.last.status, MessageStatus.queued);
+      expect(hostChat.messages.single.status, MessageStatus.queued);
       await tester.pump(const Duration(seconds: 6));
       await tester.pump();
       await tester.pump();
@@ -186,6 +194,16 @@ void main() {
       expect(guest.current?.members.single.id, host.identity);
       expect(guestRadio.joins, 2);
       expect(guest.connectionNotice, contains('connected automatically'));
+      expect(host.online(hostChat), isTrue);
+      expect(guest.online(guestChat), isTrue);
+      expect(hostChat.messages.where((m) => !m.isMine).map((m) => m.text), [
+        'first queued text',
+        'second queued text',
+      ]);
+      expect(guestChat.messages.last.text, 'queued reply');
+      for (final message in [...guestChat.messages, ...hostChat.messages]) {
+        expect(message.status, MessageStatus.delivered);
+      }
 
       await guest.blockUser(Peer(host.identity, host.name));
       expect(guest.active, isFalse);
