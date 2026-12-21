@@ -12,14 +12,17 @@ import 'mesh_cipher.dart';
 import 'mesh_handshake.dart';
 import 'mesh_relay.dart';
 import 'secure_mesh.dart';
+import 'range_policy.dart';
 
 final _id = RegExp(r'^[0-9a-f]{32}$');
 
 class MeshPath {
-  MeshPath(this.peer, this.link, this.hops, this.revision);
+  MeshPath(this.peer, this.link, this.hops, this.revision, {double? cost})
+    : cost = cost ?? hops.length.toDouble();
   final Peer peer;
   final String link, revision;
   final List<String> hops;
+  final double cost;
 }
 
 class _Neighbour {
@@ -29,6 +32,7 @@ class _Neighbour {
   bool local = false, remote = false;
   DateTime lastSeen = DateTime.now();
   List<MeshPath> routes = [];
+  int writeMs = 0;
   bool get approved => local && remote;
 }
 
@@ -89,12 +93,22 @@ class LiveMesh {
   final _random = Random();
   Timer? _dialTimer;
   final _suspended = <String>{};
+  final _retryAt = <String, DateTime>{};
+  final _failures = <String, int>{};
+  final _routeChanged = <String, DateTime>{};
   Timer? _confirmationRetry;
 
   void _discovered(Peer peer) {
     found(peer);
-    if (_candidates.contains(peer.id)) return;
-    if (_candidates.length == 64) _candidates.removeAt(0);
+    if (_candidates.contains(peer.id)) {
+      _scheduleDial();
+      return;
+    }
+    if (_candidates.length == 64) {
+      final old = _candidates.removeAt(0);
+      _retryAt.remove(old);
+      _failures.remove(old);
+    }
     _candidates.add(peer.id);
     _scheduleDial();
   }
@@ -107,21 +121,42 @@ class LiveMesh {
         _candidates.isEmpty) {
       return;
     }
-    _dialTimer = Timer(Duration(milliseconds: 150 + _random.nextInt(600)), () {
-      _dialTimer = null;
-      if (!_running || outgoing != null) return;
-      for (final id in _candidates.toList()) {
-        if (_neighbours.containsKey(id) ||
-            (id.startsWith('out:') &&
-                _neighbours.containsKey('in:${id.substring(4)}'))) {
-          continue;
+    final available = _candidates
+        .where(
+          (id) =>
+              !_neighbours.containsKey(id) &&
+              !(id.startsWith('out:') &&
+                  _neighbours.containsKey('in:${id.substring(4)}')),
+        )
+        .toList();
+    if (available.isEmpty) return;
+    final now = DateTime.now();
+    final earliest = available
+        .map((id) => _retryAt[id] ?? now)
+        .reduce((a, b) => a.isBefore(b) ? a : b);
+    final wait = earliest.isAfter(now)
+        ? earliest.difference(now)
+        : Duration.zero;
+    _dialTimer = Timer(
+      wait + Duration(milliseconds: 150 + _random.nextInt(600)),
+      () {
+        _dialTimer = null;
+        if (!_running || outgoing != null) return;
+        for (final id in _candidates.toList()) {
+          if ((_retryAt[id]?.isAfter(DateTime.now()) ?? false) ||
+              _neighbours.containsKey(id) ||
+              (id.startsWith('out:') &&
+                  _neighbours.containsKey('in:${id.substring(4)}'))) {
+            continue;
+          }
+          _candidates.remove(id);
+          _candidates.add(id);
+          unawaited(join(id));
+          break;
         }
-        _candidates.remove(id);
-        _candidates.add(id);
-        unawaited(join(id));
-        break;
-      }
-    });
+        _scheduleDial();
+      },
+    );
   }
 
   final Peer me;
@@ -174,7 +209,7 @@ class LiveMesh {
     try {
       await secure.join(link);
       if (!_running || _nonce != token) return;
-      _joinTimeout = Timer(const Duration(seconds: 60), () {
+      _joinTimeout = Timer(const Duration(seconds: 20), () {
         if (_nonce == token) {
           _reject(link);
         }
@@ -276,6 +311,8 @@ class LiveMesh {
 
   void _approved(String link, _Neighbour n) {
     if (n.approved) {
+      _retryAt.remove(link);
+      _failures.remove(link);
       if (outgoing == link) _joinTimeout?.cancel();
       secure.approveLink(link);
       n.lastSeen = DateTime.now();
@@ -293,16 +330,20 @@ class LiveMesh {
   void _remove(String link) {
     if (!_running) return;
     if (outgoing == link) {
+      final failures = _failures[link] ?? 0;
+      _retryAt[link] = DateTime.now().add(retryDelay(failures));
+      _failures[link] = (failures + 1).clamp(0, 4);
       _joinTimeout?.cancel();
       outgoing = _nonce = null;
       if (radio case final BluetoothRadio transport) {
         unawaited(transport.leave(link));
       }
     }
+    secure.router.revokeLink(link);
     if (_neighbours.remove(link) != null) {
-      secure.router.revokeLink(link);
       _rebuild();
     }
+    _scheduleDial();
     changed();
   }
 
@@ -332,7 +373,18 @@ class LiveMesh {
           .toString()
           .substring(0, 32);
       routes.add(
-        MeshPath(peer, link, [n.peer.id, ...path.cast<String>()], tag),
+        MeshPath(
+          peer,
+          link,
+          [n.peer.id, ...path.cast<String>()],
+          tag,
+          cost: row['cost'] is num && (row['cost'] as num).isFinite
+              ? (row['cost'] as num).toDouble().clamp(
+                  path.length.toDouble(),
+                  100.0,
+                )
+              : path.length.toDouble(),
+        ),
       );
     }
     n.lastSeen = DateTime.now();
@@ -341,29 +393,85 @@ class LiveMesh {
   }
 
   void _rebuild({bool newLink = false}) {
+    final now = DateTime.now();
     final next = <String, MeshPath>{};
+    final options = <String, List<MeshPath>>{};
+    void add(MeshPath route) {
+      if (route.hops.length > MeshRelay.maxHops) return;
+      options.putIfAbsent(route.peer.id, () => []).add(route);
+    }
+
     for (final e in _neighbours.entries) {
       final n = e.value;
       if (!n.approved) continue;
-      next[n.peer.id] = MeshPath(n.peer, e.key, [n.peer.id], n.token);
-    }
-    for (final n in _neighbours.values.where((n) => n.approved)) {
+      final cost = linkCost(
+        rssi: radio is LinkSignalSource
+            ? (radio as LinkSignalSource).signalFor(e.key)
+            : null,
+        silent: now.difference(n.lastSeen),
+        writeMs: n.writeMs,
+      );
+      add(MeshPath(n.peer, e.key, [n.peer.id], n.token, cost: cost));
       for (final route in n.routes) {
-        final old = next[route.peer.id];
-        if ((old == null && next.length < 10) ||
-            (old != null && old.hops.length > route.hops.length)) {
-          next[route.peer.id] = route;
-        }
+        add(
+          MeshPath(
+            route.peer,
+            route.link,
+            route.hops,
+            route.revision,
+            cost: cost + route.cost,
+          ),
+        );
       }
+    }
+    // Keep directly attached neighbours represented when the advertised peer
+    // budget is full, so a large remote list cannot hide a local relay.
+    final order = <String>{
+      for (final n in _neighbours.values.where((n) => n.approved)) n.peer.id,
+      ...options.keys,
+    };
+    for (final id in order) {
+      if (next.length >= 10) break;
+      final choices = options[id]!
+        ..sort((a, b) {
+          final order = a.cost.compareTo(b.cost);
+          return order != 0 ? order : a.hops.length.compareTo(b.hops.length);
+        });
+      final best = choices.first;
+      final old = paths[id];
+      final current = choices
+          .where((r) => r.link == old?.link && r.revision == old?.revision)
+          .firstOrNull;
+      next[id] =
+          !newLink &&
+              current != null &&
+              retainRoute(
+                currentCost: current.cost,
+                bestCost: best.cost,
+                age: now.difference(_routeChanged[id] ?? now),
+                currentHealthy:
+                    now
+                        .difference(_neighbours[current.link]!.lastSeen)
+                        .inSeconds <
+                    36,
+              )
+          ? current
+          : best;
     }
     bool same(String id) =>
         next[id]?.link == paths[id]?.link &&
         next[id]?.revision == paths[id]?.revision &&
         next[id]?.peer.name == paths[id]?.peer.name;
     if (next.length == paths.length && next.keys.every(same)) {
+      final metricChanged = next.keys.any(
+        (id) => (next[id]!.cost - paths[id]!.cost).abs() >= 0.5,
+      );
+      paths
+        ..clear()
+        ..addAll(next);
       // A fast peer can advertise while our permit is still being sent.
       // Announce the routes once this link can carry our reply.
-      if (newLink) _publish();
+      if (newLink || metricChanged) _publish();
       return;
     }
     for (final id in paths.keys.where((id) => !same(id)).toList()) {
@@ -376,6 +484,10 @@ class LiveMesh {
         _forget(id);
       }
     }
+    for (final id in next.keys.where((id) => !same(id))) {
+      _routeChanged[id] = now;
+    }
+    _routeChanged.removeWhere((id, _) => !next.containsKey(id));
     paths
       ..clear()
       ..addAll(next);
@@ -412,13 +524,16 @@ class LiveMesh {
                 'peer': route.peer.toJson(),
                 'path': route.hops,
                 'revision': route.revision,
+                'cost': route.cost,
               },
         ];
+        final watch = Stopwatch()..start();
         await secure.router.sendDirect(link, {
           't': 'routes',
           'token': n.token,
           'routes': routes,
         });
+        n.writeMs = ((n.writeMs * 3 + watch.elapsedMilliseconds) / 4).round();
       } while (_dirty.contains(link));
     } catch (_) {
       _remove(link);
@@ -433,6 +548,7 @@ class LiveMesh {
     for (final e in _neighbours.entries.toList()) {
       if (now.difference(e.value.lastSeen).inSeconds > 60) _reject(e.key);
     }
+    _rebuild();
     _publish();
     for (final e in _waiting.entries.toList()) {
       if (now.difference(e.value).inMinutes >= 2) {

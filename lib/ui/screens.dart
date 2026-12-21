@@ -9,6 +9,7 @@ import 'mesh_panel.dart';
 import 'splash.dart';
 import 'terms_screen.dart';
 import 'safety_screens.dart';
+import 'range_status_screen.dart';
 import '../services/chat_transport.dart';
 import '../state/app_state.dart';
 
@@ -1390,6 +1391,20 @@ class SettingsScreen extends StatelessWidget {
           trailing: TextButton(
             onPressed: state.revokeRelay,
             child: const Text('Withdraw'),
+          ),
+        ),
+      if (!state.demo && BluetoothRadio.isAndroid)
+        ListTile(
+          leading: const Icon(Icons.network_check),
+          title: const Text('Bluetooth range status'),
+          subtitle: const Text(
+            'Connection mode, background service and relay routes',
+          ),
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute<void>(
+              builder: (_) => RangeStatusScreen(state: state),
+            ),
           ),
         ),
       SwitchListTile(

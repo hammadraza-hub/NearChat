@@ -7,6 +7,7 @@ extension MeshChats on AppState {
   Future<void> allowRelay() async {
     if (radio case final BluetoothRadio transport when !demo) {
       await transport.requestRelayAccess();
+      await ConnectionNotifications.prepare();
     }
     if (!await preferences.setBool('bluetooth.relayAllowed', true)) {
       throw StateError('Could not save relay permission. Try again.');

@@ -4,7 +4,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/domain/chat.dart';
 import 'package:nearchat/domain/media.dart';
-import 'package:nearchat/services/chat_transport.dart' show Receive;
+import 'package:nearchat/services/chat_transport.dart'
+    show Receive, LinkSignalSource;
 import 'package:nearchat/services/frames.dart';
 import 'package:nearchat/state/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,7 +13,21 @@ import 'bluetooth_mesh_router_test.dart' show FakeRadio;
 import 'offline_test.dart' show Memory;
 import 'receipts_test.dart' show MemoryVault;
 
-class _Radio extends FakeRadio {
+class _Radio extends FakeRadio implements LinkSignalSource {
+  final signals = <String, int>{};
+  int failJoins = 0, attempts = 0;
+  @override
+  int? signalFor(String link) => signals[link];
+  @override
+  Future<void> join(String link) async {
+    attempts++;
+    if (failJoins > 0) {
+      failJoins--;
+      throw StateError('Temporarily out of range');
+    }
+    await super.join(link);
+  }
+
   late void Function(Peer peer) advertise;
   @override
   Future<void> start(
@@ -142,6 +157,39 @@ void main() {
       app.dispose();
     }
   });
+
+  test('weak direct link keeps a healthier two-hop route', () async {
+    ra.peers['ac'] = rc;
+    rc.peers['ac'] = ra;
+    ra.signals['ac'] = -96;
+    rc.signals['ac'] = -96;
+    await link(c, a, 'ac');
+    final chat = a.privateChatFor(c.identity)!;
+    expect(a.mesh!.paths[c.identity]!.hops, [b.identity, c.identity]);
+    a.send(chat, 'via the stable relay');
+    await until(() => chat.messages.single.status == MessageStatus.delivered);
+    expect(c.conversations.single.messages.single.text, 'via the stable relay');
+  });
+
+  test(
+    'failed relay reconnect retries automatically and drains text once',
+    () async {
+      final before = rb.attempts;
+      rb.failJoins = 1;
+      rb.lost('bc');
+      rc.lost('bc');
+      final chat = a.privateChatFor(c.identity)!;
+      await until(() => !a.online(chat));
+      a.send(chat, 'deliver after automatic retry');
+      expect(chat.messages.single.status, MessageStatus.queued);
+      await until(() => rb.attempts > before);
+      expect(chat.messages.single.status, MessageStatus.queued);
+      await until(() => chat.messages.single.status == MessageStatus.delivered);
+      expect(rb.attempts, before + 2);
+      expect(c.conversations.single.messages.length, 1);
+      expect(b.conversations, isEmpty);
+    },
+  );
 
   test(
     'the same private chat moves from a direct link to a relay and drains queued text',

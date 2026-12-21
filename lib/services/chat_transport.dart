@@ -28,7 +28,11 @@ abstract interface class Radio {
   Future<void> stop();
 }
 
-class BluetoothRadio implements Radio {
+abstract interface class LinkSignalSource {
+  int? signalFor(String link);
+}
+
+class BluetoothRadio implements Radio, LinkSignalSource {
   BluetoothRadio({
     PeripheralManager Function()? createPeripheralManager,
     CentralManager Function()? createCentralManager,
@@ -50,6 +54,23 @@ class BluetoothRadio implements Radio {
   /// Enables simultaneous advertising and an outgoing GATT connection.
   /// The caller must separately approve peers and route packets.
   bool meshMode = false;
+  bool _backgroundRequested = false;
+  Future<void> stopBackgroundService() async {
+    if (!_backgroundRequested) return;
+    _backgroundRequested = false;
+    await AndroidNearby.stopBackground();
+  }
+
+  final _signals = <String, (int, DateTime)>{};
+  @override
+  int? signalFor(String link) {
+    final address = link.replaceFirst(RegExp(r'^(in:|out:)'), '').toLowerCase();
+    final sample = _signals[address];
+    return sample != null && DateTime.now().difference(sample.$2).inSeconds < 30
+        ? sample.$1
+        : null;
+  }
+
   AndroidNearby? _android;
   void Function(String)? onFailure;
   void Function()? onScanFinished;
@@ -184,6 +205,8 @@ class BluetoothRadio implements Radio {
             : 'scan',
         requestPermission: !automatic,
       );
+      await android.keepAlive();
+      _backgroundRequested = true;
       if (paired) {
         await android.paired(host, onPacket, found, lost, fail);
         return;
@@ -214,7 +237,8 @@ class BluetoothRadio implements Radio {
           break;
         } on PlatformException catch (e) {
           final detail = '${e.code} ${e.message}';
-          if (!_useAndroidAdapter || !detail.contains('IllegalStateException')) {
+          if (!_useAndroidAdapter ||
+              !detail.contains('IllegalStateException')) {
             rethrow;
           }
           if (attempt >= 2) {
@@ -332,8 +356,19 @@ class BluetoothRadio implements Radio {
             );
           },
           fail,
-          filtered: backgroundScan,
+          filtered: backgroundScan || meshMode,
           mesh: meshMode,
+          signal: (address, rssi) {
+            final key = UUID.fromAddress(address).toString().toLowerCase();
+            final old = _signals[key];
+            if (_signals.length >= 128 && old == null) {
+              _signals.remove(_signals.keys.first);
+            }
+            _signals[key] = (
+              old == null ? rssi : ((old.$1 * 3 + rssi) / 4).round(),
+              DateTime.now(),
+            );
+          },
         );
       } else {
         await m.startDiscovery(serviceUUIDs: [_service]);
@@ -513,6 +548,7 @@ class BluetoothRadio implements Radio {
       }
     }
     _devices.clear();
+    _signals.clear();
     _frames.clear();
     _payloads.clear();
     _guests.clear();

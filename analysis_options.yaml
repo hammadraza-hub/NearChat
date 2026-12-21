@@ -4,4 +4,6 @@ analyzer:
     - android/**
     - ios/**
     - web/**
+    # Upstream Pigeon generator input; generated runtime sources are retained.
+    - third_party/bluetooth_low_energy_android/api.dart
 include: package:flutter_lints/flutter.yaml

@@ -58,7 +58,7 @@ extension AutomaticReconnect on AppState {
     }
     _reconnectTimer?.cancel();
     final epoch = _reconnectEpoch;
-    final seconds = immediate ? 0 : (5 * (1 << _reconnectFailures.clamp(0, 3)));
+    final seconds = immediate ? 0 : (2 * (1 << _reconnectFailures.clamp(0, 4)));
     if (!immediate) _reconnectFailures++;
     _reconnectTimer = Timer(Duration(seconds: seconds), () async {
       if (_disposed ||

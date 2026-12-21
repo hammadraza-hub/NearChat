@@ -684,6 +684,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> stop([String? reason, bool retry = false]) async {
+    if (!retry && reason == null && radio is BluetoothRadio) {
+      await (radio as BluetoothRadio).stopBackgroundService();
+    }
     _relayRetry?.cancel();
     _candidateTimer?.cancel();
     _candidateTimer = null;
@@ -1029,6 +1032,9 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (radio is BluetoothRadio) {
+      unawaited((radio as BluetoothRadio).stopBackgroundService());
+    }
     _relayRetry?.cancel();
     _candidateTimer?.cancel();
     _disposed = true;

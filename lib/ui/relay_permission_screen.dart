@@ -51,7 +51,7 @@ class _RelayPermissionScreenState extends State<RelayPermissionScreen> {
           ),
           const SizedBox(height: 16),
           const Text(
-            'With Bluetooth on and the app open, this phone can automatically forward encrypted messages between people beyond direct range. Relaying uses battery.',
+            'With Bluetooth on, this phone can automatically forward encrypted messages between people beyond direct range. On Android, an ongoing notification keeps relay active while the app is in the background. Relaying uses battery. Force-stopping or closing the app can stop relay.',
           ),
           const SizedBox(height: 16),
           const Text(

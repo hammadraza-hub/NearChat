@@ -18,6 +18,28 @@ class AndroidNearby {
   bool _closed = false;
 
   static Future<void> settings() => channel.invokeMethod<void>('settings');
+  static Future<void> stopBackground() async {
+    try {
+      await channel.invokeMethod<void>('stopBackground');
+    } on PlatformException {
+      // Bluetooth access may have been revoked.
+    } on MissingPluginException {
+      // No native service exists on other platforms.
+    }
+  }
+
+  static Future<Map<String, dynamic>> rangeStatus() async =>
+      await channel.invokeMapMethod<String, dynamic>('rangeStatus') ?? {};
+
+  Future<void> keepAlive() async {
+    // Starting a service may be restricted when an old session is restored in
+    // the background. Foreground chat must still work if Android declines it.
+    try {
+      await channel.invokeMethod<void>('keepAlive');
+    } on PlatformException {
+      // The diagnostics screen reports whether the service actually started.
+    }
+  }
 
   Future<void> prepare(String mode, {bool requestPermission = true}) async {
     await channel.invokeMethod<void>(
@@ -32,18 +54,23 @@ class AndroidNearby {
     void Function(String) fail, {
     bool filtered = false,
     bool mesh = false,
+    void Function(String address, int rssi)? signal,
   }) async {
     _scanning = true;
     channel.setMethodCallHandler((call) async {
       if (!_scanning || _closed) return;
       if (call.method == 'failure') {
         fail(call.arguments as String);
+      } else if (call.method == 'signal') {
+        final data = call.arguments as Map;
+        signal?.call(data['address'] as String, data['rssi'] as int);
       } else if (call.method == 'found') {
         final address = call.arguments as String;
         if (!_seen.add(address)) return;
         try {
           await register(address);
         } catch (_) {
+          _seen.remove(address);
           if (_scanning && !_closed) {
             fail(
               'A phone was found but Bluetooth could not open it. Try again.',
@@ -74,7 +101,7 @@ class AndroidNearby {
     if (!_scanning) return;
     _scanning = false;
     _limit?.cancel();
-    await channel.invokeMethod<void>('stop');
+    await channel.invokeMethod<void>('stopScan');
   }
 
   Future<void> paired(

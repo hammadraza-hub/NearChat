@@ -25,6 +25,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.UUID
 import java.util.concurrent.Executors
+import dev.zeekr.bluetooth_low_energy_android.RangeSupport
 
 // Permission checks run before each session. Android may also revoke access mid-session.
 @SuppressLint("MissingPermission")
@@ -43,6 +44,8 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
     private var socket: BluetoothSocket? = null
     private var generation = 0
     private var disposed = false
+    private var scanMode = "Stopped"
+    private var scanPowerTask: Runnable? = null
 
     init { channel.setMethodCallHandler(::handle) }
 
@@ -60,6 +63,25 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
                     result.success(null)
                 }
                 "stop" -> { stop(); result.success(null) }
+                "stopScan" -> { stopScan(); result.success(null) }
+                "keepAlive" -> {
+                    if (!RelayService.running) {
+                        val intent = Intent(activity, RelayService::class.java)
+                        if (Build.VERSION.SDK_INT >= 26) activity.startForegroundService(intent)
+                        else activity.startService(intent)
+                    }
+                    result.success(null)
+                }
+                "stopBackground" -> {
+                    activity.stopService(Intent(activity, RelayService::class.java))
+                    result.success(null)
+                }
+                "rangeStatus" -> result.success(RangeSupport.snapshot() + mapOf(
+                    "codedSupported" to (Build.VERSION.SDK_INT >= 26 && adapter.isLeCodedPhySupported),
+                    "extendedSupported" to (Build.VERSION.SDK_INT >= 26 && adapter.isLeExtendedAdvertisingSupported),
+                    "scanning" to scanMode,
+                    "background" to RelayService.running
+                ))
                 "settings" -> {
                     activity.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
                     result.success(null)
@@ -132,16 +154,25 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
     }
 
     // Match in software. Some controllers drop 128-bit UUID filters before the app sees them.
-    private fun scan(service: ParcelUuid, filtered: Boolean = false) {
+    private fun scan(service: ParcelUuid, filtered: Boolean = false, extended: Boolean = true, balanced: Boolean = false) {
+        stopScan()
         val ble = checkNotNull(adapter.bluetoothLeScanner)
-        val seen = mutableSetOf<String>()
+        val reported = mutableMapOf<String, Long>()
         val listener = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 if (callback !== this) return
                 val record = result.scanRecord ?: return
                 if (record.serviceUuids?.contains(service) != true && record.getServiceData(service) == null) return
                 val address = result.device.address
-                if (seen.add(address)) channel.invokeMethod("found", address)
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!reported.containsKey(address) || now - reported.getValue(address) >= 5000) {
+                    if (reported.size >= 128 && !reported.containsKey(address)) reported.remove(reported.keys.first())
+                    reported[address] = now
+                    // Dart deduplicates successful registration. Repeated sightings
+                    // let a transient getPeripheral failure recover without a rescan.
+                    channel.invokeMethod("found", address)
+                    channel.invokeMethod("signal", mapOf("address" to address, "rssi" to result.rssi))
+                }
             }
 
             override fun onBatchScanResults(results: MutableList<ScanResult>) {
@@ -150,6 +181,10 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
 
             override fun onScanFailed(code: Int) {
                 if (callback !== this) return
+                if (extended && code == SCAN_FAILED_FEATURE_UNSUPPORTED) {
+                    main.post { if (callback === this) scan(service, filtered, false, balanced) }
+                    return
+                }
                 val hint = if (code == 6) "Wait 30 seconds before scanning again." else
                     "Toggle Bluetooth or use Paired phones."
                 channel.invokeMethod("failure", "Bluetooth scan failed ($code). $hint")
@@ -157,10 +192,37 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
         }
         callback = listener
         scanner = ble
-        val options = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .setReportDelay(0).build()
+        val builder = ScanSettings.Builder().setScanMode(
+            if (balanced) ScanSettings.SCAN_MODE_BALANCED else ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setReportDelay(0)
+        if (Build.VERSION.SDK_INT >= 26 && extended) {
+            builder.setLegacy(false)
+            builder.setPhy(if (adapter.isLeCodedPhySupported) ScanSettings.PHY_LE_ALL_SUPPORTED else BluetoothDevice.PHY_LE_1M)
+        }
+        val options = builder.build()
         val filters = if (filtered) listOf(ScanFilter.Builder().setServiceUuid(service).build()) else null
-        ble.startScan(filters, options, listener)
+        try {
+            ble.startScan(filters, options, listener)
+            scanMode = if (Build.VERSION.SDK_INT >= 26 && extended && adapter.isLeCodedPhySupported)
+                "1M + Coded" else "1M"
+            scanMode += if (balanced) " · balanced" else " · fast"
+            // Change duty cycle only when connection state warrants it. Never
+            // repeatedly restart scans on every advertisement (Android throttles).
+            val adjust = object : Runnable {
+                override fun run() {
+                    if (callback !== listener) return
+                    val connected = RangeSupport.hasLinks()
+                    if (connected != balanced) scan(service, filtered, extended, connected)
+                    else main.postDelayed(this, 45000)
+                }
+            }
+            scanPowerTask = adjust
+            main.postDelayed(adjust, 45000)
+        } catch (e: IllegalArgumentException) {
+            if (extended) scan(service, filtered, false, balanced) else throw e
+        } catch (e: UnsupportedOperationException) {
+            if (extended) scan(service, filtered, false, balanced) else throw e
+        }
     }
 
     // A separate private chat using a secure RFCOMM socket between bonded phones.
@@ -255,12 +317,19 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
         }
     }
 
-    private fun stop() {
-        generation++
+    private fun stopScan() {
+        scanPowerTask?.let { main.removeCallbacks(it) }
+        scanPowerTask = null
         val previous = callback
         callback = null
         if (previous != null) runCatching { scanner?.stopScan(previous) }
         scanner = null
+        scanMode = "Stopped"
+    }
+
+    private fun stop() {
+        generation++
+        stopScan()
         runCatching { server?.close() }
         runCatching { socket?.close() }
         server = null
@@ -271,6 +340,7 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
         disposed = true
         channel.setMethodCallHandler(null)
         stop()
+        activity.stopService(Intent(activity, RelayService::class.java))
         reads.shutdownNow()
         writes.shutdownNow()
     }
