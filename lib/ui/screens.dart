@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../config/legal_links.dart';
@@ -212,10 +214,10 @@ class BluetoothSetupScreen extends StatelessWidget {
                   subtitle: Text('Find phones running Bluetooth Chat.'),
                 ),
                 ListTile(
-                  leading: Icon(Icons.verified_user_outlined),
-                  title: Text('Verify your chat partner'),
+                  leading: Icon(Icons.qr_code_scanner),
+                  title: Text('Add a chat partner'),
                   subtitle: Text(
-                    'Open Nearby and compare safety codes with your chat partner.',
+                    'Open Nearby and scan a private QR once for each new contact.',
                   ),
                 ),
                 ListTile(
@@ -420,7 +422,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 : s.current?.title ?? 'Bluetooth active',
                           ),
                           subtitle: s.meshAttention
-                              ? const Text('Review requests and safety codes')
+                              ? const Text('Review requests and invitations')
                               : null,
                           trailing: const Icon(Icons.chevron_right),
                           onTap: () => changePage(1),
@@ -851,6 +853,91 @@ Future<bool> confirm(
     ) ??
     false;
 
+class _ChatReconnectBar extends StatefulWidget {
+  const _ChatReconnectBar({required this.state, required this.chat});
+  final AppState state;
+  final Conversation chat;
+
+  @override
+  State<_ChatReconnectBar> createState() => _ChatReconnectBarState();
+}
+
+class _ChatReconnectBarState extends State<_ChatReconnectBar> {
+  Timer? _timeout;
+
+  @override
+  void dispose() {
+    _timeout?.cancel();
+    super.dispose();
+  }
+
+  void _failed(String message) {
+    if (!mounted || !widget.state.canReconnectChat(widget.chat)) return;
+    _timeout?.cancel();
+    setState(() => _timeout = null);
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      showError(context, message);
+    }
+  }
+
+  Future<void> _connect() async {
+    if (_timeout != null || widget.state.busy) return;
+    setState(() {
+      _timeout = Timer(const Duration(seconds: 30), () {
+        _failed(
+          'Still out of reach. Check Bluetooth on both phones and try again.',
+        );
+      });
+    });
+    try {
+      await widget.state.reconnectChat(widget.chat);
+    } on StateError catch (error) {
+      _failed(error.message);
+    } catch (_) {
+      _failed('Could not connect. Check Bluetooth and try again.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connecting = _timeout != null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      child: FilledButton(
+        onPressed: connecting || widget.state.busy ? null : _connect,
+        style: FilledButton.styleFrom(
+          backgroundColor: const Color(0xFFB71C1C),
+          foregroundColor: Colors.white,
+          minimumSize: const Size.fromHeight(48),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              connecting ? Icons.bluetooth_searching : Icons.bluetooth_disabled,
+              size: 20,
+            ),
+            const SizedBox(width: 8),
+            Expanded(child: Text(connecting ? 'Connecting…' : 'Disconnected')),
+            if (!connecting) ...[
+              const SizedBox(width: 6),
+              const Text(
+                'Connect',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(width: 4),
+              const Icon(Icons.refresh, size: 18),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.state, required this.chat});
   final AppState state;
@@ -999,6 +1086,7 @@ class _ChatScreenState extends State<ChatScreen> {
         body: SafeArea(
           child: Column(
             children: [
+              if (s.canReconnectChat(c)) _ChatReconnectBar(state: s, chat: c),
               if (c.demo) const DemoNotice(chat: true),
               if (s.error != null)
                 ListTile(
@@ -1013,9 +1101,7 @@ class _ChatScreenState extends State<ChatScreen> {
               if (s.meshAttention)
                 TextButton(
                   onPressed: () => Navigator.pop(context),
-                  child: const Text(
-                    'Review safety codes and invitations in Nearby',
-                  ),
+                  child: const Text('Review invitations in Nearby'),
                 ),
               if (s.requests.isNotEmpty)
                 TextButton(
@@ -1169,7 +1255,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     blocked
                         ? 'Unblock the user to send messages.'
                         : s.usesRelay(c)
-                        ? 'Open Nearby and verify your chat partner.'
+                        ? 'Open Nearby to connect to your contacts.'
                         : 'Reconnect from Nearby to send messages.',
                   ),
                   trailing: TextButton(

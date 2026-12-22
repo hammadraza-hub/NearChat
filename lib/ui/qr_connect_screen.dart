@@ -8,7 +8,7 @@ import '../services/contact_qr.dart';
 import '../services/qr_connection.dart';
 import '../state/app_state.dart';
 import 'qr_scanner_screen.dart';
-import 'safety_code_dialog.dart';
+import '../services/pairings.dart';
 
 String? validateContactQr(String value) {
   try {
@@ -38,7 +38,8 @@ class QrActions extends StatelessWidget {
 }
 
 class QrConnectScreen extends StatefulWidget {
-  const QrConnectScreen({super.key, required this.state});
+  const QrConnectScreen({super.key, required this.state, this.target});
+  final Peer? target;
   final AppState state;
   @override
   State<QrConnectScreen> createState() => _QrConnectScreenState();
@@ -47,16 +48,51 @@ class QrConnectScreen extends StatefulWidget {
 class _QrConnectScreenState extends State<QrConnectScreen> {
   String? error;
   bool opening = false;
+  late ChatInvite invite;
+  Timer? expiry;
+
+  @override
+  void initState() {
+    super.initState();
+    _issue();
+  }
+
+  void _issue() {
+    expiry?.cancel();
+    invite = ChatInvite(onlyPeer: widget.target?.id);
+    widget.state.pairings.invitation = invite;
+    expiry = Timer(ChatInvite.lifetime, () {
+      if (mounted) setState(_revoke);
+    });
+  }
+
+  void _revoke() {
+    if (widget.state.pairings.invitation == invite) {
+      widget.state.pairings.invitation = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    expiry?.cancel();
+    _revoke();
+    super.dispose();
+  }
+
   Future<void> connect(String raw) async {
     if (opening) return;
     late final ContactQr contact;
     try {
       contact = ContactQr.parse(raw);
+      if (widget.target != null && widget.target!.id != contact.id) {
+        throw const FormatException('This QR belongs to a different contact.');
+      }
     } on FormatException catch (e) {
       setState(() => error = e.message);
       return;
     }
     setState(() {
+      _revoke();
       opening = true;
       error = null;
     });
@@ -67,21 +103,30 @@ class _QrConnectScreenState extends State<QrConnectScreen> {
       ),
     );
     if (!mounted) return;
-    setState(() => opening = false);
+    setState(() {
+      opening = false;
+      if (chat == null) _issue();
+    });
     if (chat != null) Navigator.pop(context, chat);
   }
 
   Future<void> scan() async {
+    setState(_revoke);
     final raw = await Navigator.push<String>(
       context,
       MaterialPageRoute(
         builder: (_) => QrScannerScreen(validate: validateContactQr),
       ),
     );
-    if (raw != null && mounted) await connect(raw);
+    if (!mounted) return;
+    if (raw != null) await connect(raw);
+    if (mounted && !opening && ModalRoute.of(context)?.isCurrent == true) {
+      setState(_issue);
+    }
   }
 
   Future<void> paste() async {
+    setState(_revoke);
     final input = TextEditingController();
     final result = await showDialog<String>(
       context: context,
@@ -109,6 +154,9 @@ class _QrConnectScreenState extends State<QrConnectScreen> {
     await Future<void>.delayed(const Duration(milliseconds: 300));
     input.dispose();
     if (result != null && mounted) await connect(result);
+    if (mounted && !opening && ModalRoute.of(context)?.isCurrent == true) {
+      setState(_issue);
+    }
   }
 
   @override
@@ -119,13 +167,25 @@ class _QrConnectScreenState extends State<QrConnectScreen> {
       final hint = app.mesh != null && app.radio is BluetoothRadio
           ? (app.radio as BluetoothRadio).discoveryHint
           : null;
+      final current = app.pairings.invitation == invite && !invite.expired;
+      final peer = invite.claimedBy;
+      final chat = peer != null && app.mesh?.verified(peer) == true
+          ? app.privateChatFor(peer)
+          : null;
       final code = ContactQr(
+        invite: invite.token,
         id: app.identity,
         name: app.name.isEmpty ? 'NearChat user' : app.name,
         hint: hint,
       ).encode();
       return Scaffold(
-        appBar: AppBar(title: const Text('Connect via QR')),
+        appBar: AppBar(
+          title: Text(
+            widget.target == null
+                ? 'Connect via QR'
+                : 'Chat with ${widget.target!.name}',
+          ),
+        ),
         body: ListView(
           padding: const EdgeInsets.all(20),
           children: [
@@ -135,38 +195,54 @@ class _QrConnectScreenState extends State<QrConnectScreen> {
               style: Theme.of(context).textTheme.titleLarge,
             ),
             const SizedBox(height: 12),
-            Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 280),
-                child: ColoredBox(
-                  color: Colors.white,
-                  child: QrImageView(
-                    data: code,
-                    size: 240,
-                    padding: const EdgeInsets.all(18),
-                    backgroundColor: Colors.white,
-                    semanticsLabel: 'NearChat contact QR for ${app.name}',
+            if (app.pairings.locked)
+              const Text(
+                'Unlock your phone and reopen NearChat to access contacts.',
+              )
+            else if (chat != null)
+              FilledButton(
+                onPressed: () => Navigator.pop(context, chat),
+                child: const Text('Open chat'),
+              )
+            else if (!current)
+              OutlinedButton(
+                onPressed: () => setState(_issue),
+                child: const Text('Show new QR'),
+              )
+            else ...[
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 280),
+                  child: ColoredBox(
+                    color: Colors.white,
+                    child: QrImageView(
+                      data: code,
+                      size: 240,
+                      padding: const EdgeInsets.all(18),
+                      backgroundColor: Colors.white,
+                      semanticsLabel: 'NearChat contact QR for ${app.name}',
+                    ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'This QR belongs to this phone profile. Show it to the person you want to chat with. Clearing app data or reinstalling creates a new identity.',
-              textAlign: TextAlign.center,
-            ),
-            TextButton.icon(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: code));
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Contact code copied')),
-                  );
-                }
-              },
-              icon: const Icon(Icons.copy),
-              label: const Text('Copy contact code'),
-            ),
+              const SizedBox(height: 12),
+              const Text(
+                'Private QR · one use · 2 minutes. Show only to your contact. Keep this page open.',
+                textAlign: TextAlign.center,
+              ),
+              TextButton.icon(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: code));
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Contact code copied')),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy),
+                label: const Text('Copy contact code'),
+              ),
+            ],
             if (error != null)
               Text(
                 error!,
@@ -187,7 +263,7 @@ class _QrConnectScreenState extends State<QrConnectScreen> {
                 child: const Text('Start Bluetooth chat'),
               ),
             const Text(
-              'Keep Bluetooth on and both apps running. Scanning selects the contact; compare or scan safety codes on both phones before messaging.',
+              'One person scans, the other shows their QR. Saved contacts reconnect automatically when Bluetooth is available.',
             ),
           ],
         ),
@@ -210,7 +286,6 @@ class QrContactScreen extends StatefulWidget {
 
 class _QrContactScreenState extends State<QrContactScreen> {
   late QrConnection connection;
-  bool showingCode = false;
   @override
   void initState() {
     super.initState();
@@ -226,21 +301,6 @@ class _QrContactScreenState extends State<QrContactScreen> {
   void dispose() {
     connection.dispose();
     super.dispose();
-  }
-
-  Future<void> verify() async {
-    final pending = connection.pending, mesh = widget.state.mesh;
-    if (pending == null || mesh == null || showingCode) return;
-    setState(() => showingCode = true);
-    await showDialog(
-      context: context,
-      builder: (_) => SafetyCodeDialog(
-        peerName: widget.contact.name,
-        pending: pending,
-        verifyCode: (code) => mesh.confirm(widget.contact.id, pending, code),
-      ),
-    );
-    if (mounted) setState(() => showingCode = false);
   }
 
   @override
@@ -261,11 +321,9 @@ class _QrContactScreenState extends State<QrContactScreen> {
           Text(switch (connection.stage) {
             QrConnectionStage.searching =>
               'Looking for this contact over Bluetooth or a nearby relay…',
-            QrConnectionStage.verify =>
-              'Contact found. Verify safety codes on both phones.',
             QrConnectionStage.waiting =>
-              'Waiting for the other phone. Open Nearby and verify the safety code there.',
-            QrConnectionStage.connected => 'Connected and verified.',
+              'Connecting privately… Keep the QR open on the other phone.',
+            QrConnectionStage.connected => 'Connected.',
             QrConnectionStage.failed =>
               connection.error ?? 'Could not connect.',
           }, textAlign: TextAlign.center),
@@ -273,11 +331,6 @@ class _QrContactScreenState extends State<QrContactScreen> {
           if (connection.stage == QrConnectionStage.searching ||
               connection.stage == QrConnectionStage.waiting)
             const LinearProgressIndicator(),
-          if (connection.stage == QrConnectionStage.verify)
-            FilledButton(
-              onPressed: showingCode ? null : verify,
-              child: const Text('Verify safety code'),
-            ),
           if (connection.stage == QrConnectionStage.connected)
             FilledButton(
               onPressed: () => Navigator.pop(context, connection.chat),

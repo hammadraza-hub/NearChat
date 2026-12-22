@@ -5,8 +5,7 @@ import 'package:cryptography/cryptography.dart';
 
 import 'mesh_cipher.dart';
 
-/// An ephemeral key offer for one peer. Authentication requires comparing the
-/// resulting safety code with the other person over a trusted channel.
+/// Per-session X25519. MeshSessionExchange authenticates each key before use.
 class MeshHandshake {
   MeshHandshake._(this.localId, this._keyPair, this.publicKey);
 
@@ -24,7 +23,7 @@ class MeshHandshake {
     return MeshHandshake._(localId, pair, List.unmodifiable(public.bytes));
   }
 
-  Future<PendingMeshSession> prepare(String peerId, List<int> peerKey) async {
+  Future<MeshKeys> prepare(String peerId, List<int> peerKey) async {
     if (_used) throw StateError('Create a new handshake for each session.');
     if (peerId.isEmpty ||
         peerId.length > 128 ||
@@ -40,11 +39,6 @@ class MeshHandshake {
     ]..sort((a, b) => a[0].compareTo(b[0]));
     final transcript = utf8.encode(jsonEncode(['mesh-key-v1', participants]));
     final fingerprint = hashes.sha256.convert(transcript).bytes;
-    final code = fingerprint
-        .take(8)
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join()
-        .toUpperCase();
     final shared = await X25519().sharedSecretKey(
       keyPair: _keyPair,
       remotePublicKey: SimplePublicKey(peerKey, type: KeyPairType.x25519),
@@ -57,22 +51,20 @@ class MeshHandshake {
       nonce: fingerprint,
       info: utf8.encode('bluetooth-chat-mesh-session-v1'),
     );
-    return PendingMeshSession._(code, key);
+    final resume = await Hkdf(hmac: Hmac.sha256(), outputLength: 32).deriveKey(
+      secretKey: shared,
+      nonce: fingerprint,
+      info: utf8.encode('nearchat-pair-reconnect-v2'),
+    );
+    return MeshKeys(
+      MeshCipher(key),
+      base64UrlEncode(await resume.extractBytes()),
+    );
   }
 }
 
-class PendingMeshSession {
-  PendingMeshSession._(this.safetyCode, this._key);
-  final String safetyCode;
-  final SecretKey _key;
-  bool _confirmed = false;
-
-  /// Call only after the user compared this code with the intended peer.
-  MeshCipher confirm(String verifiedCode) {
-    if (_confirmed || verifiedCode != safetyCode) {
-      throw StateError('The peer safety code has not been verified.');
-    }
-    _confirmed = true;
-    return MeshCipher(_key);
-  }
+class MeshKeys {
+  MeshKeys(this.cipher, this.reconnect);
+  final MeshCipher cipher;
+  final String reconnect;
 }

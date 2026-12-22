@@ -5,11 +5,10 @@ import '../domain/chat.dart';
 import '../state/app_state.dart';
 import 'contact_qr.dart';
 import 'live_mesh.dart';
-import 'mesh_handshake.dart';
 
-enum QrConnectionStage { searching, verify, waiting, connected, failed }
+enum QrConnectionStage { searching, waiting, connected, failed }
 
-/// Tracks one scanned contact without interrupting other chats or approving it.
+/// Tracks one scanned contact without interrupting other chats.
 class QrConnection extends ChangeNotifier {
   QrConnection(
     this.app,
@@ -25,7 +24,6 @@ class QrConnection extends ChangeNotifier {
   bool _closed = false, _started = false, _working = false;
   LiveMesh? _session;
   bool _requested = false;
-  PendingMeshSession? get pending => app.mesh?.codes[contact.id];
   Conversation? get chat => app.privateChatFor(contact.id);
 
   Future<void> start() async {
@@ -54,11 +52,21 @@ class QrConnection extends ChangeNotifier {
       );
       return;
     }
+    if (app.pairings.locked) {
+      _fail('Unlock your phone and reopen NearChat to access saved contacts.');
+      return;
+    }
+    if (contact.invite == null && app.pairings.saved(contact.id) == null) {
+      _fail(
+        'This old QR is for discovery only. Scan a fresh QR on the updated app.',
+      );
+      return;
+    }
     app.addListener(_changed);
     _timer = Timer(
       timeout,
       () => _fail(
-        'Connection timed out. Keep both apps open and Bluetooth on, then retry.',
+        'Connection timed out. Keep both phones nearby and scan a fresh QR.',
       ),
     );
     try {
@@ -75,15 +83,6 @@ class QrConnection extends ChangeNotifier {
 
   void _set(QrConnectionStage next) {
     if (!_closed && stage != next) {
-      if (next == QrConnectionStage.verify) {
-        _timer?.cancel();
-        _timer = Timer(
-          const Duration(minutes: 2),
-          () => _fail(
-            'Verification expired. Go back and scan the contact again.',
-          ),
-        );
-      }
       stage = next;
       if (next == QrConnectionStage.connected) {
         app.analytics.event(UsageEvent.qrConnected);
@@ -131,8 +130,6 @@ class QrConnection extends ChangeNotifier {
         _timer?.cancel();
         mesh.clearPreferredPeer(contact.id);
         _set(QrConnectionStage.connected);
-      } else if (mesh.codes.containsKey(contact.id)) {
-        _set(QrConnectionStage.verify);
       } else if (!mesh.paths.containsKey(contact.id)) {
         _requested = false;
         _set(QrConnectionStage.searching);
@@ -140,9 +137,11 @@ class QrConnection extends ChangeNotifier {
         _set(QrConnectionStage.waiting);
         if (!_requested && !mesh.verifying(contact.id)) {
           _requested = true;
-          await mesh.verify(contact.id);
-          if (!_closed && mesh.codes.containsKey(contact.id)) {
-            _set(QrConnectionStage.verify);
+          await mesh.connect(contact.id, invite: contact.invite);
+          if (!_closed && mesh.verified(contact.id) && chat != null) {
+            _timer?.cancel();
+            mesh.clearPreferredPeer(contact.id);
+            _set(QrConnectionStage.connected);
           }
         }
       }

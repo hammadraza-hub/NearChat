@@ -16,6 +16,7 @@ import '../services/local_history.dart';
 import '../services/reconnect_target.dart';
 import '../services/connection_notifications.dart';
 import '../services/live_mesh.dart';
+import '../services/pairings.dart';
 import '../services/mesh_chat_messages.dart';
 import '../services/mesh_media_transfers.dart';
 
@@ -59,6 +60,7 @@ class AppState extends ChangeNotifier {
   final UsageAnalytics analytics;
   final History? history;
   Timer? _relayRetry;
+  late final pairings = Pairings(identity);
   LiveMesh? _mesh;
   LiveMesh? get mesh => _mesh;
   late MeshChatMessages _meshText;
@@ -208,6 +210,8 @@ class AppState extends ChangeNotifier {
   final _deadlines = <String, Timer>{};
   Future<void> _saving = Future.value();
   final _onlineChats = <String>{};
+  // Only a discovery hint. A private session still needs the saved pair key.
+  final _lastChatLinks = <String, String>{};
 
   @override
   void notifyListeners() {
@@ -241,6 +245,14 @@ class AppState extends ChangeNotifier {
       throw StateError(
         'Could not save this phone identity. Check device storage and retry.',
       );
+    }
+    if (!demo) {
+      try {
+        await pairings.load();
+      } catch (_) {
+        // A locked key store must not cause a new QR to replace saved keys.
+        pairings.locked = true;
+      }
     }
     final json = await history?.read();
     if (json != null) {

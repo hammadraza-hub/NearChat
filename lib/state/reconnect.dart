@@ -1,6 +1,54 @@
 part of 'app_state.dart';
 
 extension AutomaticReconnect on AppState {
+  bool canReconnectChat(Conversation chat) {
+    if (demo || !canQueueText(chat) || online(chat)) return false;
+    final id = chat.members.single.id;
+    return privateChatFor(id) == chat &&
+        (pairings.saved(id) != null ||
+            (!chat.mesh && reconnectTarget?.peer.id == id));
+  }
+
+  /// Start discovery from this conversation, without changing the user's
+  /// auto-reconnect preference or substituting a different saved contact.
+  Future<void> reconnectChat(Conversation chat) async {
+    if (!canReconnectChat(chat) || busy) return;
+    final id = chat.members.single.id;
+    if (pairings.saved(id) != null) {
+      if (!relayAllowed) {
+        throw StateError('Allow Bluetooth relay to reconnect.');
+      }
+      if (active && _mesh == null) {
+        throw StateError('End the current Bluetooth session first.');
+      }
+      if (_mesh == null) await startMesh();
+      if (_disposed || !canReconnectChat(chat)) return;
+      final session = _mesh;
+      if (session == null || !active) {
+        throw StateError(error ?? 'Turn on Bluetooth and try again.');
+      }
+      await session.retrySavedPeer(id, lastLink: _lastChatLinks[id]);
+      return;
+    }
+    // Older direct/paired conversations have a single saved target.
+    final target = reconnectTarget;
+    if (target == null || target.peer.id != id) return;
+    if (active) {
+      if (_autoAttempt && current == null) {
+        _tryAutoJoin();
+        return;
+      }
+      throw StateError('End the current Bluetooth session first.');
+    }
+    _reconnectTimer?.cancel();
+    _reconnectEpoch++;
+    _recentReconnectLinks.clear();
+    await _startSavedConnection(target);
+    if (!_disposed && !active && !busy) {
+      throw StateError(error ?? 'Turn on Bluetooth and try again.');
+    }
+  }
+
   bool get _shouldRetryReconnect {
     final target = reconnectTarget;
     return autoReconnectEnabled &&
@@ -69,17 +117,25 @@ extension AutomaticReconnect on AppState {
           isBlocked(target.peer.id)) {
         return;
       }
-      _autoAttempt = true;
-      analytics.event(UsageEvent.reconnectAttempt);
-      await start(hosting: target.host, usePaired: target.paired);
-      if (!_disposed && _autoAttempt && active && !host && current == null) {
-        _reconnectTimer = Timer(const Duration(seconds: 30), () {
-          if (_autoAttempt && current == null && active && joining == null) {
-            unawaited(stop('Waiting for the saved phone.', true));
-          }
-        });
-      }
+      await _startSavedConnection(target);
     });
+  }
+
+  Future<void> _startSavedConnection(ReconnectTarget target) async {
+    _autoAttempt = true;
+    analytics.event(UsageEvent.reconnectAttempt);
+    await start(hosting: target.host, usePaired: target.paired);
+    if (!_disposed &&
+        _autoAttempt &&
+        active &&
+        (!host || !autoReconnectEnabled) &&
+        current == null) {
+      _reconnectTimer = Timer(const Duration(seconds: 30), () {
+        if (_autoAttempt && current == null && active && joining == null) {
+          unawaited(stop('Waiting for the saved phone.', true));
+        }
+      });
+    }
   }
 
   void _tryAutoJoin() {
@@ -109,7 +165,6 @@ extension AutomaticReconnect on AppState {
             busy ||
             joining != null ||
             nearby.isEmpty ||
-            !autoReconnectEnabled ||
             isBlocked(target.peer.id)) {
           return;
         }
@@ -140,7 +195,9 @@ extension AutomaticReconnect on AppState {
       final nonce = packet['nonce'];
       if (target == null ||
           !target.host ||
-          !autoReconnectEnabled ||
+          // A user can explicitly request one saved session with automatic
+          // retries off. This attempt ends on success, stop or timeout.
+          (!autoReconnectEnabled && !_autoAttempt) ||
           groupId != null ||
           full ||
           isBlocked(target.peer.id) ||

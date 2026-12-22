@@ -57,10 +57,7 @@ extension MeshChats on AppState {
 
   Iterable<Conversation> get meshInvites => _invites.values;
   bool get meshAttention =>
-      _mesh != null &&
-      (_mesh!.requests.isNotEmpty ||
-          _mesh!.codes.isNotEmpty ||
-          _invites.isNotEmpty);
+      _mesh != null && (_mesh!.requests.isNotEmpty || _invites.isNotEmpty);
 
   double? receivingFor(Conversation c) => usesRelay(c)
       ? (_mesh == null ? null : _meshMedia.progressFor(c))
@@ -95,6 +92,7 @@ extension MeshChats on AppState {
     session = LiveMesh(
       radio: radio,
       me: Peer(identity, name),
+      pairings: pairings,
       blocked: isBlocked,
       changed: () {
         if (live()) _refresh();
@@ -251,6 +249,8 @@ extension MeshChats on AppState {
   }
 
   void _verifiedPeer(Peer p) {
+    final route = _mesh?.paths[p.id];
+    if (route != null) _lastChatLinks[p.id] = route.link;
     analytics.event(
       (_mesh?.paths[p.id]?.hops.length ?? 0) > 1
           ? UsageEvent.relayPeerConnected
@@ -322,7 +322,9 @@ extension MeshChats on AppState {
         title.trim().isEmpty ||
         title.trim().characters.length > 40 ||
         title.trim().length > 100) {
-      throw StateError('Enter a group name and select 2 to 6 verified people.');
+      throw StateError(
+        'Enter a group name and select 2 to 6 connected people.',
+      );
     }
     final c = _chat(
       freshId(),
@@ -408,7 +410,7 @@ extension MeshChats on AppState {
     if (accept) {
       final session = _mesh;
       if (session == null || !c.members.every((p) => session.verified(p.id))) {
-        _issue('Verify each group member before joining.');
+        _issue('Connect to each group member before joining.');
         return;
       }
       final chat = _chat(
@@ -533,7 +535,7 @@ extension MeshChats on AppState {
 
   void _sendMesh(Conversation c, String body, ChatMessage? retry) {
     if (!online(c)) {
-      throw StateError('Reconnect and verify everyone before sending.');
+      throw StateError('Reconnect to everyone before sending.');
     }
     if (retry != null &&
         (!c.messages.contains(retry) ||
@@ -582,7 +584,7 @@ extension MeshChats on AppState {
     Attachment asset,
     Uint8List bytes,
   ) async {
-    if (!online(c)) throw StateError('Reconnect and verify all members.');
+    if (!online(c)) throw StateError('Reconnect to all members.');
     final session = _mesh;
     asset.check(bytes);
     await vault.put(asset, bytes);

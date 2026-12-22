@@ -54,7 +54,10 @@ class MeshNetwork {
     final phase = payload['phase'],
         exchange = payload['exchange'],
         key = payload['key'];
-    if (payload.length != 3 ||
+    final auth = payload['auth'];
+    if (payload.length != 4 ||
+        auth is! String ||
+        auth.length != 44 ||
         (phase != 'offer' && phase != 'answer') ||
         exchange is! String ||
         !RegExp(r'^[0-9a-f]{32}$').hasMatch(exchange) ||
@@ -63,13 +66,13 @@ class MeshNetwork {
       return false;
     }
     try {
-      return base64Decode(key).length == 32;
+      return base64Decode(key).length == 32 && base64Decode(auth).length == 32;
     } on FormatException {
       return false;
     }
   }
 
-  /// Public key offers are unauthenticated until the safety codes are compared.
+  /// Only endpoints hold the credential needed to authenticate a key offer.
   Future<void> sendKeyExchange(String destination, Packet payload) async {
     if (destination.isEmpty ||
         destination == localId ||

@@ -1,3 +1,4 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,8 +24,9 @@ class NearbyRadio extends FakeRadio {
 }
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   testWidgets(
-    'Nearby links and verifies a phone, then uses the actual chat composer',
+    'Nearby adds a contact without manual verification, then uses the actual chat composer',
     (tester) async {
       tester.view.physicalSize = const Size(390, 820);
       tester.view.devicePixelRatio = 1;
@@ -70,26 +72,15 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(find.byTooltip('Approve link'), findsNothing);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Verify'));
-      await pumpUntil(
-        () =>
-            find.text('Verify safety code').evaluate().isNotEmpty ||
-            find.text('Code').evaluate().isNotEmpty,
-      );
-      if (find.text('Verify safety code').evaluate().isEmpty) {
-        await tester.tap(find.text('Code'));
-        await tester.pumpAndSettle();
-      }
-      expect(find.text('Verify safety code'), findsOneWidget);
-      final pending = b.mesh!.codes[a.identity]!;
-      await tester.enterText(find.byType(TextField), pending.safetyCode);
-      await tester.tap(find.text('Verify').last);
+      expect(find.text('Verify'), findsNothing);
+      await tester.tap(find.text('Add'));
       await tester.pumpAndSettle();
-      expect(find.text('Chat'), findsNothing);
-      b.mesh!.confirm(a.identity, pending, pending.safetyCode);
-      await pumpUntil(() => find.text('Chat').evaluate().isNotEmpty);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Chat'));
+      expect(find.text('Chat with Bob'), findsOneWidget);
+      final invite = a.pairings.invitation!;
+      await b.mesh!.connect(a.identity, invite: invite.token);
+      await pumpUntil(() => find.text('Open chat').evaluate().isNotEmpty);
+      expect(find.text('Verify safety code'), findsNothing);
+      await tester.tap(find.text('Open chat'));
       await tester.pumpAndSettle();
       expect(find.text('Online'), findsOneWidget);
       expect(a.conversations.single.lastSeen, isNotNull);
@@ -108,8 +99,12 @@ void main() {
         MessageStatus.delivered,
       );
       await tester.enterText(find.byType(TextField), 'after the link drops');
-      await a.stop();
+      await tester.tap(find.byTooltip('Chat details'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Disconnect'));
+      await tester.pumpAndSettle();
+      expect(find.text('Disconnected'), findsOneWidget);
+      expect(find.text('Connect'), findsOneWidget);
       expect(find.textContaining('Last seen today at'), findsOneWidget);
       expect(find.text('after the link drops'), findsOneWidget);
       await tester.tap(find.byTooltip('Send'));
@@ -118,9 +113,45 @@ void main() {
       expect(find.byType(TextField), findsOneWidget);
       expect(a.conversations.single.messages.last.status, MessageStatus.queued);
       final restored = Conversation.from(jsonDecode(a.snapshot).single as Map);
-      expect(restored.lastSeen!.millisecondsSinceEpoch,
-          a.conversations.single.lastSeen!.millisecondsSinceEpoch);
+      expect(
+        restored.lastSeen!.millisecondsSinceEpoch,
+        a.conversations.single.lastSeen!.millisecondsSinceEpoch,
+      );
       expect(b.conversations.single.messages, hasLength(1));
+      final original = a.conversations.single;
+      await tester.enterText(find.byType(TextField), 'keep this draft');
+      await tester.tap(find.text('Connect'));
+      await tester.pump();
+      expect(find.text('Connecting…'), findsOneWidget);
+      expect(find.text('Add'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+      await pumpUntil(
+        () =>
+            a.online(original) &&
+            original.messages.last.status == MessageStatus.delivered,
+      );
+      expect(find.text('Disconnected'), findsNothing);
+      expect(find.text('Online'), findsOneWidget);
+      expect(find.text('keep this draft'), findsOneWidget);
+      expect(a.conversations.single, same(original));
+      expect(b.conversations.single.messages.map((m) => m.text), [
+        'from the composer',
+        'after the link drops',
+      ]);
+      // Stay in the same conversation and allow a retry if the peer is away.
+      await b.stop();
+      await tester.pumpAndSettle();
+      tester.view.physicalSize = const Size(320, 640);
+      await tester.pump();
+      await tester.tap(find.text('Disconnected'));
+      await tester.pump();
+      expect(find.text('Connecting…'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pump();
+      expect(find.text('Connect'), findsOneWidget);
+      expect(find.text('keep this draft'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await a.stop();
       await tester.pageBack();
       await tester.pumpAndSettle();
       expect(a.mesh, isNull);

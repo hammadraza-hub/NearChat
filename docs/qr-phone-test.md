@@ -1,6 +1,6 @@
-# Build 21: two-phone QR and three-phone relay test
+# Build 25 — private chat, reconnect and relay tests
 
-Install the same build 21 test APK on phones A, B and C. Keep the existing app
+Install the same build 25 test APK on phones A, B and C. Keep the existing app
 data when updating from the previous compatible test APK. Complete Terms,
 relay consent and profile setup on each phone. Allow Bluetooth/Nearby devices;
 allow Camera on phones that scan. Start with all apps in the foreground.
@@ -9,32 +9,40 @@ allow Camera on phones that scan. Start with all apps in the foreground.
 
 1. On C, open Nearby -> Connect via QR and leave My QR visible.
 2. On A, open Connect via QR -> Scan QR and scan C.
-3. A should find C and offer Verify safety code. On C, return to Nearby and open
-   the pending verification for A.
-4. On C choose Show my safety QR; on A choose Scan safety QR.
-5. A now displays a reciprocal safety QR. C scans it. Finish both dialogs.
-6. A chooses Open chat. Send text both ways and check delivery/read status.
-7. Give B and C the same display name, then repeat with C's QR: A must select C.
-
-Contact QR is stable in identity across normal launches. To check fallback,
-save/copy C's contact code, restart C's Bluetooth session, then use the old code
-on A. It should still find C, though it may take normal discovery time.
+3. A taps Open chat. C can open the new conversation on the QR page or in Chats.
+4. Send text both ways and check that B sees no private conversation.
+5. Repeat with B. A should now have two independent chats. Alternate between
+   them using Back and Chats. Send replies from B and C while A has the other
+   conversation open. Check the author, destination, unread count and receipts.
+6. Try an expired, previously used or closed invitation from a fourth unpaired
+   device. No chat should be created. A saved contact should reconnect even
+   when the original QR is gone.
+7. Give B and C the same display name and check that the selected QR determines
+   the destination. Deny camera access and use a fresh, privately pasted code.
 
 ## Disconnect and reconnect
 
-1. Keep A and C verified. Move C out of range while keeping NearChat running.
+With A and C paired, open C's chat on A. Use Chat details → Disconnect on A
+only. Leave C running. Send one numbered text while offline and type a draft.
+Tap the red Disconnected / Connect button at the top of the conversation.
+Check that the same chat returns to Online, the draft stays intact, and C
+receives the queued text only once. No QR or Nearby screen should appear.
+Repeat with C out of reach. After 30 seconds the button should allow a retry.
+Bring C back into range and check that automatic reconnect still works.
+
+1. Keep A and C connected. Move C out of range while keeping NearChat running.
 2. Type and send a numbered message from A. The composer must remain available
    and the message must remain queued.
 3. Return C to range. Wait for route recovery, then check the message arrives
    once and A's status changes after a receipt.
-4. Repeat with Bluetooth off/on on C. A full radio-session restart can require
-   safety verification again; this is different from a temporary lost link.
+4. Repeat with Bluetooth off/on on C. Restart C and then both endpoints.
+   No additional scan should be needed for a saved pair.
 5. Repeat screen-off for several minutes and record device model, Android
    version, battery policy and reconnect time.
 
 ## Three-phone relay: A -> B -> C
 
-1. First verify A and C while nearby. B needs only its one-time relay consent
+1. First pair A and C while nearby. B needs only its one-time relay consent
    and a running NearChat Bluetooth session.
 2. Move A and C beyond direct range with B between them, within reach of both.
 3. Check Bluetooth diagnostics and send a numbered message from A to C, then C

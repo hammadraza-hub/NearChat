@@ -1,10 +1,13 @@
 import 'package:flutter/widgets.dart';
 import '../domain/chat.dart';
 
-/// A public contact locator. It never grants approval or carries a secret.
+import 'pairings.dart';
+
+/// Version 2 is a private, single-use invitation. Version 1 locates saved peers only.
 class ContactQr {
-  ContactQr({required this.id, required this.name, this.hint}) {
-    if (!_id.hasMatch(id) ||
+  ContactQr({required this.id, required this.name, this.hint, this.invite}) {
+    if ((invite != null && !ChatInvite.valid(invite!)) ||
+        !_id.hasMatch(id) ||
         name.trim().isEmpty ||
         name.length > 100 ||
         name.characters.length > 40 ||
@@ -14,14 +17,20 @@ class ContactQr {
     }
   }
   final String id, name;
-  final String? hint;
+  final String? hint, invite;
   static final _id = RegExp(r'^[0-9a-f]{32}$');
   static final _hint = RegExp(r'^[0-9a-f]{16}$');
   Peer get peer => Peer(id, name);
   String encode() => Uri(
     scheme: 'nearchat',
     host: 'contact',
-    queryParameters: {'v': '1', 'id': id, 'name': name, 'hint': ?hint},
+    queryParameters: {
+      'v': invite == null ? '1' : '2',
+      'invite': ?invite,
+      'id': id,
+      'name': name,
+      'hint': ?hint,
+    },
   ).toString();
 
   static ContactQr parse(String raw) {
@@ -38,38 +47,17 @@ class ContactQr {
         uri.hasPort ||
         uri.queryParametersAll.values.any((v) => v.length != 1) ||
         uri.queryParameters.keys.any(
-          (k) => !{'v', 'id', 'name', 'hint'}.contains(k),
+          (k) => !{'v', 'id', 'name', 'hint', 'invite'}.contains(k),
         ) ||
-        uri.queryParameters['v'] != '1') {
+        uri.queryParameters['v'] !=
+            (uri.queryParameters.containsKey('invite') ? '2' : '1')) {
       throw const FormatException('Scan a NearChat contact QR code.');
     }
     return ContactQr(
       id: uri.queryParameters['id'] ?? '',
       name: uri.queryParameters['name'] ?? '',
       hint: uri.queryParameters['hint'],
+      invite: uri.queryParameters['invite'],
     );
-  }
-}
-
-class SafetyQr {
-  static String encode(String code) => 'nearchat://verify?v=1&code=$code';
-  static String parse(String raw) {
-    if (raw.length > 128) throw const FormatException('Invalid safety QR.');
-    final uri = Uri.tryParse(raw);
-    final code = uri?.queryParameters['code'] ?? '';
-    if (uri == null ||
-        uri.scheme != 'nearchat' ||
-        uri.host != 'verify' ||
-        uri.path.isNotEmpty ||
-        uri.fragment.isNotEmpty ||
-        uri.userInfo.isNotEmpty ||
-        uri.hasPort ||
-        uri.queryParameters.length != 2 ||
-        uri.queryParametersAll.values.any((v) => v.length != 1) ||
-        uri.queryParameters['v'] != '1' ||
-        !RegExp(r'^[0-9A-F]{16}$').hasMatch(code)) {
-      throw const FormatException('Scan the safety QR on the other phone.');
-    }
-    return code;
   }
 }

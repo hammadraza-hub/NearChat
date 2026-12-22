@@ -1,3 +1,4 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -8,6 +9,7 @@ import 'reconnect_test.dart' show MemoryPreferences;
 import 'bluetooth_mesh_router_test.dart' show FakeRadio;
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   testWidgets('an older long emoji profile still opens a usable contact QR', (
     tester,
   ) async {
@@ -26,6 +28,8 @@ void main() {
     await expectLater(app.setName(original), throwsArgumentError);
     await app.setName('علی 👋');
     expect(app.name, 'علی 👋');
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(app.pairings.invitation, isNull);
   });
 
   testWidgets(
@@ -48,7 +52,11 @@ void main() {
         validateContactQr(ContactQr(id: app.identity, name: app.name).encode()),
         isNull,
       );
-      await tester.scrollUntilVisible(find.text('Paste contact code'), 150);
+      await tester.scrollUntilVisible(
+        find.text('Paste contact code').hitTestable(),
+        150,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Paste contact code'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'https://example.com');

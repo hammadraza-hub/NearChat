@@ -1,3 +1,4 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'dart:async';
 
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart' as ble;
@@ -284,6 +285,7 @@ class _Phone {
 }
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
     'Android relay permission stays off after denial and saves after a successful retry',
@@ -385,7 +387,7 @@ void main() {
             a.app.mesh!.paths.containsKey(c.app.identity) &&
             c.app.mesh!.paths.containsKey(a.app.identity),
       );
-      await live.verify(a.app, c.app);
+      await live.pair(a.app, c.app);
       final first = a.app.conversations.single,
           last = c.app.conversations.single;
       a.app.send(first, 'سلام from A');

@@ -8,8 +8,7 @@ import 'package:flutter/widgets.dart';
 import '../domain/chat.dart';
 import 'chat_transport.dart';
 import 'frames.dart';
-import 'mesh_cipher.dart';
-import 'mesh_handshake.dart';
+import 'pairings.dart';
 import 'mesh_relay.dart';
 import 'secure_mesh.dart';
 import 'range_policy.dart';
@@ -42,6 +41,7 @@ class LiveMesh {
   LiveMesh({
     required this.radio,
     required this.me,
+    required this.pairings,
     required this.blocked,
     required this.changed,
     required this.problem,
@@ -55,6 +55,7 @@ class LiveMesh {
       radio: radio,
       localId: me.id,
       acceptPeer: _known,
+      pairings: pairings,
       routeFor: (id) {
         final route = paths[id];
         if (route == null || !_known(id)) return null;
@@ -69,19 +70,19 @@ class LiveMesh {
           _remove(link);
         }
       },
-      onSafetyCode: (peer, offer) {
-        codes[peer] = offer;
+      resuming: _waiting.containsKey,
+      onSession: (peer) {
+        _awaitConfirmation(peer);
         changed();
       },
       onExpired: (peer) {
-        codes.remove(peer);
-        problem('Verification expired. Try again.');
+        if (_known(peer)) changed();
       },
       onDeliver: _receive,
       onError: (_) {
         if (_running) {
           problem(
-            'A mesh packet could not be processed. Check the link and safety codes.',
+            'A mesh packet could not be processed. Check the Bluetooth link.',
           );
         }
       },
@@ -198,7 +199,7 @@ class LiveMesh {
   late final SecureMesh secure;
   final _neighbours = <String, _Neighbour>{};
   final paths = <String, MeshPath>{};
-  final codes = <String, PendingMeshSession>{};
+  final Pairings pairings;
   final _verified = <String>{};
   final _waiting = <String, DateTime>{};
   final _sendingRoutes = <String>{}, _dirty = <String>{};
@@ -526,6 +527,7 @@ class LiveMesh {
     }
     _scheduleDial();
     _publish();
+    _reconnectSaved();
     changed();
   }
 
@@ -580,33 +582,65 @@ class LiveMesh {
     _rebuild();
     _publish();
     for (final e in _waiting.entries.toList()) {
-      if (now.difference(e.value).inMinutes >= 2) {
+      if (now.difference(e.value).inSeconds >= 12) {
         _forget(e.key);
-        problem('Verification timed out. Request a new safety code.');
+      }
+    }
+    _reconnectSaved();
+  }
+
+  void _reconnectSaved() {
+    for (final id in paths.keys.toList()) {
+      if (pairings.saved(id) != null &&
+          !verified(id) &&
+          !verifying(id) &&
+          _known(id) &&
+          secure.exchange.hasCapacity) {
+        unawaited(connect(id));
       }
     }
   }
 
-  Future<void> verify(String peer) async {
+  /// A manual retry should not stop the radio or break another chat's route.
+  Future<void> retrySavedPeer(String id, {String? lastLink}) async {
+    if (!_running ||
+        blocked(id) ||
+        pairings.saved(id) == null ||
+        verified(id)) {
+      return;
+    }
+    if (_known(id)) {
+      if (_waiting.containsKey(id)) {
+        _signal(id, 'ready');
+      } else if (!verifying(id)) {
+        await connect(id);
+      }
+      return;
+    }
+    // Try the last first hop (possibly a relay) before other advertisers.
+    // The address may have changed, so keep ordinary discovery running.
+    final candidate = lastLink?.replaceFirst(RegExp(r'^in:'), 'out:');
+    if (candidate != null && _candidates.remove(candidate)) {
+      _candidates.insert(0, candidate);
+      _retryAt.remove(candidate);
+    }
+    _dialTimer?.cancel();
+    _dialTimer = null;
+    _scheduleDial();
+    _publish();
+  }
+
+  Future<void> connect(String peer, {String? invite}) async {
     if (!_known(peer) || verified(peer) || verifying(peer)) return;
     try {
-      final request = secure.initiate(peer);
+      final request = secure.initiate(peer, invite: invite);
       changed();
       await request;
     } catch (_) {
-      if (_running) problem('Could not start verification. Try again.');
+      if (_running && invite != null) {
+        problem('Could not start chat. Scan a fresh QR.');
+      }
     }
-  }
-
-  MeshCipher confirm(String peer, PendingMeshSession pending, String code) {
-    if (!_known(peer) || !identical(codes[peer], pending)) {
-      throw StateError('This safety code has expired.');
-    }
-    final cipher = secure.confirm(peer, code);
-    codes.remove(peer);
-    _awaitConfirmation(peer);
-    changed();
-    return cipher;
   }
 
   void _awaitConfirmation(String peer) {
@@ -640,6 +674,15 @@ class LiveMesh {
       if (kind == 'ready') _signal(peer, 'readyAck');
       _waiting.remove(peer);
       if (_verified.add(peer)) {
+        unawaited(
+          secure.exchange.remember(peer).catchError((Object _) {
+            if (_running) {
+              problem(
+                'Chat connected, but the reconnect key could not be saved.',
+              );
+            }
+          }),
+        );
         onVerified(paths[peer]!.peer);
         changed();
       }
@@ -649,13 +692,12 @@ class LiveMesh {
   }
 
   Future<void> send(String peer, Packet packet) async {
-    if (!verified(peer)) throw StateError('Verify the recipient first.');
+    if (!verified(peer)) throw StateError('Connect to the recipient first.');
     await secure.send(peer, packet);
   }
 
   void _forget(String id) {
     _suspended.remove(id);
-    codes.remove(id);
     _waiting.remove(id);
     _verified.remove(id);
     secure.exchange.forget(id);
@@ -678,7 +720,6 @@ class LiveMesh {
     ];
     secure.exchange.clear();
     secure.router.network.clear();
-    codes.clear();
     paths.clear();
     _verified.clear();
     _waiting.clear();

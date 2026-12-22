@@ -4,9 +4,9 @@ Flutter text, photo and audio chat for nearby phones. A brief, skippable splash 
 
 ## Nearby chat
 
-After accepting the terms, allow Bluetooth relaying on each phone. Keep the app open and Bluetooth on. Nearby links form automatically. For example, A and C can chat through B when both are in range of B. On A, choose **Verify** beside C, then open **Code** on both phones. Compare the two codes in person or on an independent trusted call. Enter the other phone’s code on each device. Both users should see **Chat**. The relay can participate without verifying a chat or reading its contents.
+After accepting the terms, allow Bluetooth relaying on each phone. Keep the app open and Bluetooth on. Nearby links form automatically. For example, A and C can chat through B when both are in range of B. Open **Nearby → Connect via QR** on both endpoints. A scans C’s private QR once, then taps **Open chat**. B does not need the invitation. Repeat with another person to keep multiple private chats connected. Return to **Chats** to switch conversations. Use the same updated version on every participating phone, including relays.
 
-For a group, verify every pair first. Select **New group**, invite two to six people and accept on the other phones. Open the group once everyone is connected. History stays on each endpoint. Private text waits on the sender when the route goes offline. See [the phone test procedure](docs/BLUETOOTH.md) for interruption and retry checks.
+For a group, connect each pair first. Select **New group**, invite two to six people and accept on the other phones. Open the group once everyone is connected. History stays on each endpoint. Private text waits on the sender when the route goes offline. See [the phone test procedure](docs/BLUETOOTH.md) for interruption and retry checks.
 
 ## Run
 
@@ -34,7 +34,7 @@ For a private chat between two Android phones, pair them in the phones’ Blueto
 
 1. Accept the terms, allow relaying and grant Bluetooth access on each phone.
 2. Choose a display name and avatar. Open **Nearby** on both phones.
-3. Tap **Verify** for the person you want to chat with. Compare the displayed codes and confirm the matching code on each phone.
+3. On one phone tap **Add** next to your contact. Have them scan your QR under **Connect via QR**. Keep this invitation private. It expires in two minutes or when the QR page closes.
 4. Tap **Chat**. The same conversation uses either a direct link or a route through participating phones.
 5. Try a message, emoji and Urdu. Incoming items are saved locally. Outgoing messages show delivery ticks in both the chat and the conversation list.
 6. Open chat details to disconnect or delete an inactive conversation. Settings controls nickname, avatar, appearance and local history.
@@ -61,7 +61,7 @@ Open a connected chat. Keep all participating phones, including any relay phones
 
 ## Limits and checks
 
-- Keep BLE in the foreground. Direct and paired chats do not use end-to-end encryption. Direct group hosts can read group messages. Nearby chat uses per-recipient encryption and manual verification. Its protocol has not been independently audited. Relay phones share discovery metadata and relay only over live links.
+- Keep BLE in the foreground. Direct and paired chats do not use end-to-end encryption. Direct group hosts can read group messages. Nearby chat uses per-recipient encryption and automatic authentication after the first private QR scan. Its protocol has not been independently audited. Relay phones share discovery metadata and relay only over live links.
 - Chat text and media are stored on the phone in the app support directory. There is no cloud restore. Clearing app storage or uninstalling the app can permanently erase history.
 - The protocol tests simulate three endpoints. Live Firestore path isolation was checked with two temporary anonymous identities. Real Android and iOS interoperability and Apple builds still need verification. See [Bluetooth](docs/BLUETOOTH.md).
 - Source includes no Google account credentials. Do not put service-account keys in the app.

@@ -1,7 +1,7 @@
 name: nearchat
 description: Bluetooth Chat offline Bluetooth text, photo and voice chat and anonymous Firebase path registration.
 publish_to: none
-version: 1.0.0+23
+version: 1.0.0+25
 environment:
   sdk: '>=3.10.0 <4.0.0'
   flutter: '>=3.38.0'
@@ -29,6 +29,7 @@ dependencies:
   in_app_review: 2.0.12
   in_app_update: 5.0.0
   firebase_analytics: 13.2.0
+  flutter_secure_storage: 10.0.0
 dependency_overrides:
   bluetooth_low_energy_android:
     path: third_party/bluetooth_low_energy_android

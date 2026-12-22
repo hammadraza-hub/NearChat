@@ -117,7 +117,7 @@ class _RangeStatusScreenState extends State<RangeStatusScreen> {
               ),
             ),
           const Text(
-            'A route can appear before safety-code verification. Delivery ticks confirm receipt. Force-stop and task removal end the background session.',
+            'A route can appear before a private chat connects. Delivery ticks confirm receipt. Force-stop and task removal end the background session.',
           ),
         ],
       ),

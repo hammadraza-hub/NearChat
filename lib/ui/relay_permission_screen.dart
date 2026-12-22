@@ -56,7 +56,7 @@ class _RelayPermissionScreenState extends State<RelayPermissionScreen> {
           ),
           const SizedBox(height: 16),
           const Text(
-            'Nearby participants can see your profile name and device ID. Only verified chat partners can read message content.',
+            'Nearby participants can see your profile name and device ID. Only connected chat partners can read message content.',
           ),
           const SizedBox(height: 16),
           const Text(

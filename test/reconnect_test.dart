@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/domain/chat.dart';
 import 'package:nearchat/services/chat_transport.dart';
@@ -93,6 +94,7 @@ class DelayedRadio extends AutoRadio {
 }
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   test('reconnect proof depends on both peers, roles and fresh nonces', () {
     const key =
         '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -210,6 +212,43 @@ void main() {
       await tester.pump(const Duration(minutes: 1));
       expect(guestRadio.joins, 2);
       if (host.active) await host.stop();
+    },
+  );
+
+  testWidgets(
+    'chat button reconnects the saved direct peer with auto retry off',
+    (tester) async {
+      final a = AutoRadio('host'), b = AutoRadio('guest');
+      a.other = b;
+      b.other = a;
+      final host = AppState(MemoryPreferences(), transport: a);
+      final guest = AppState(MemoryPreferences(), transport: b);
+      addTearDown(host.dispose);
+      addTearDown(guest.dispose);
+      await host.setName('Ali');
+      await guest.setName('Sara');
+      await host.start(hosting: true);
+      await guest.start(hosting: false);
+      await guest.join('host');
+      await host.answer('guest', true);
+      await tester.pump();
+      final first = host.current!, second = guest.current!;
+      await guest.setAutoReconnect(false);
+      await host.setAutoReconnect(false);
+      await guest.stop();
+      await host.stop();
+      expect(guest.canReconnectChat(second), isTrue);
+      await host.reconnectChat(first);
+      await guest.reconnectChat(second);
+      await tester.pump();
+      expect(guest.online(second), isTrue);
+      expect(host.online(first), isTrue);
+      expect(guest.autoReconnectEnabled, isFalse);
+      await guest.blockUser(Peer(host.identity, host.name));
+      expect(guest.canReconnectChat(second), isFalse);
+      await guest.reconnectChat(second);
+      expect(guest.active, isFalse);
+      await host.stop();
     },
   );
 

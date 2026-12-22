@@ -1,3 +1,5 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:nearchat/services/pairings.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -68,27 +70,17 @@ Future<void> until(bool Function() condition, {String? reason}) async {
   expect(condition(), isTrue, reason: reason);
 }
 
-Future<void> verify(AppState a, AppState b) async {
-  await a.mesh!.verify(b.identity);
-  await until(
-    () =>
-        a.mesh!.codes[b.identity] != null && b.mesh!.codes[a.identity] != null,
-    reason: 'Both endpoints must have a safety code',
-  );
-  final first = a.mesh!.codes[b.identity]!, second = b.mesh!.codes[a.identity]!;
-  expect(first.safetyCode, second.safetyCode);
-  expect(() => a.mesh!.confirm(b.identity, first, 'wrong'), throwsStateError);
-  a.mesh!.confirm(b.identity, first, second.safetyCode);
-  expect(a.mesh!.verified(b.identity), isFalse);
-  await expectLater(
-    a.mesh!.send(b.identity, {'t': 'chatText'}),
-    throwsStateError,
-  );
-  b.mesh!.confirm(a.identity, second, first.safetyCode);
+Future<void> pair(AppState a, AppState b) async {
+  final invite = b.pairings.invitation = ChatInvite(onlyPeer: a.identity);
+  await a.mesh!.connect(b.identity, invite: invite.token);
   await until(
     () => a.mesh!.verified(b.identity) && b.mesh!.verified(a.identity),
-    reason: 'Both endpoints must have confirmed the session',
+    reason: 'One scan should establish both private endpoints',
   );
+  expect(b.pairings.invitation, isNull);
+  expect(a.pairings.saved(b.identity), isNotNull);
+  expect(a.pairings.saved(b.identity), b.pairings.saved(a.identity));
+  expect(a.pairings.saved(b.identity), isNot(invite.token));
 }
 
 Future<void> link(AppState a, AppState b, String id) async {
@@ -103,6 +95,7 @@ Future<void> link(AppState a, AppState b, String id) async {
 }
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   TestWidgetsFlutterBinding.ensureInitialized();
   late AppState a, b, c;
   late _Radio ra, rb, rc;
@@ -148,7 +141,7 @@ void main() {
       reason: 'Both endpoints must discover the route through the relay',
     );
     expect(a.mesh!.paths[c.identity]!.hops, [b.identity, c.identity]);
-    await verify(a, c);
+    await pair(a, c);
   });
 
   tearDown(() async {
@@ -157,6 +150,61 @@ void main() {
       app.dispose();
     }
   });
+
+  test(
+    'one phone restarting reconnects to a running partner without a new QR',
+    () async {
+      final chat = a.privateChatFor(c.identity)!;
+      await c.stop();
+      await until(() => !a.online(chat));
+      a.send(chat, 'after one restart');
+      await c.startMesh();
+      await link(c, b, 'bc');
+      await until(() => chat.messages.single.status == MessageStatus.delivered);
+      expect(c.conversations.single.messages.single.text, 'after one restart');
+      expect(b.conversations, isEmpty);
+    },
+  );
+
+  test(
+    'two simultaneous private chats stay separate across direct and relayed links',
+    () async {
+      await pair(a, b);
+      final ab = a.privateChatFor(b.identity)!;
+      final ac = a.privateChatFor(c.identity)!;
+      expect(a.online(ab) && a.online(ac), isTrue);
+      expect(a.pairings.saved(b.identity), isNot(a.pairings.saved(c.identity)));
+      a.send(ab, 'only Bob');
+      a.send(ac, 'only Carol');
+      await until(
+        () => [
+          ab,
+          ac,
+        ].every((c) => c.messages.single.status == MessageStatus.delivered),
+      );
+      expect(b.conversations.single.messages.single.text, 'only Bob');
+      expect(c.conversations.single.messages.single.text, 'only Carol');
+      b.send(b.conversations.single, 'Bob reply');
+      c.send(c.conversations.single, 'Carol reply');
+      await until(() => ab.messages.length == 2 && ac.messages.length == 2);
+      expect(ab.messages.last.text, 'Bob reply');
+      expect(ac.messages.last.text, 'Carol reply');
+      rb.lost('bc');
+      rc.lost('bc');
+      await until(() => !a.online(ac));
+      expect(a.online(ab), isTrue);
+      final activeMesh = a.mesh;
+      expect(a.canReconnectChat(ac), isTrue);
+      expect(a.canReconnectChat(ab), isFalse);
+      await a.reconnectChat(ac);
+      expect(a.mesh, same(activeMesh));
+      expect(a.online(ab), isTrue);
+      a.send(ab, 'still connected');
+      await until(() => ab.messages.last.status == MessageStatus.delivered);
+      expect(b.conversations.single.messages.last.text, 'still connected');
+      expect(c.conversations.single.messages.length, 2);
+    },
+  );
 
   test('weak direct link keeps a healthier two-hop route', () async {
     ra.peers['ac'] = rc;
@@ -221,7 +269,7 @@ void main() {
   );
 
   test(
-    'text sent after a full disconnect survives restart and waits for verification',
+    'text sent after a full disconnect survives restart and delivers automatically with saved contacts',
     () async {
       final chat = c.conversations.single;
       await c.stop();
@@ -245,8 +293,7 @@ void main() {
       await link(a, b, 'ab');
       await link(b, c, 'bc');
       await until(() => a.mesh!.paths.containsKey(c.identity));
-      expect(a.conversations.single.messages, isEmpty);
-      await verify(a, c);
+      // No contact QR is needed after restart.
       await until(
         () =>
             restored.messages.every((m) => m.status == MessageStatus.delivered),
@@ -326,8 +373,8 @@ void main() {
   test(
     'group consent gates sending and every actual reader counts for text and voice',
     () async {
-      await verify(a, b);
-      await verify(b, c);
+      await pair(a, b);
+      await pair(b, c);
       final group = a.createMeshGroup('Trip', {b.identity, c.identity});
       await until(() => b.meshInvites.isNotEmpty && c.meshInvites.isNotEmpty);
       expect(() => a.send(group, 'not yet'), throwsStateError);

@@ -65,7 +65,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                 child: Padding(
                   padding: EdgeInsets.all(24),
                   child: Text(
-                    'Camera is unavailable. Allow Camera in app permissions and reopen the scanner. You can also paste a contact code or enter the safety code manually.',
+                    'Camera is unavailable. Allow Camera in app permissions and reopen the scanner. You can also paste a contact code.',
                   ),
                 ),
               ),

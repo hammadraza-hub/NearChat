@@ -44,7 +44,7 @@ Relay requires NearChat and owner consent on every intermediate phone. A
 continuous usable path is required for live delivery; offline text is queued
 at the sender. This does not add persistent intermediate store-and-forward.
 One outgoing GATT connection plus incoming links remains the topology limit.
-A full process restart may require endpoint safety-code verification again.
+After a restart, saved contacts reconnect using their stored credentials.
 No guaranteed distance or battery-life improvement is claimed.
 
 ## Validation

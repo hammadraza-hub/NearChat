@@ -1,10 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/chat.dart';
-import '../services/mesh_cipher.dart';
 import '../state/app_state.dart';
 import 'discovery_radar.dart';
-import 'safety_code_dialog.dart';
 import 'safety_screens.dart';
 import 'qr_connect_screen.dart';
 
@@ -13,23 +11,14 @@ class MeshPanel extends StatelessWidget {
   final AppState state;
   final ValueChanged<Conversation> open;
 
-  Future<void> _verify(BuildContext context, Peer p) async {
-    final mesh = state.mesh!;
-    final pending = mesh.codes[p.id];
-    if (pending == null) {
-      await mesh.verify(p.id);
-      if (!context.mounted || state.mesh != mesh) return;
-    }
-    final offer = mesh.codes[p.id];
-    if (offer == null) return;
-    await showDialog<MeshCipher>(
-      context: context,
-      builder: (_) => SafetyCodeDialog(
-        peerName: p.name,
-        pending: offer,
-        verifyCode: (code) => mesh.confirm(p.id, offer, code),
+  Future<void> _addContact(BuildContext context, Peer peer) async {
+    final chat = await Navigator.push<Conversation>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => QrConnectScreen(state: state, target: peer),
       ),
     );
+    if (context.mounted && chat != null) open(chat);
   }
 
   Future<void> _group(BuildContext context, List<Peer> people) async {
@@ -50,7 +39,7 @@ class MeshPanel extends StatelessWidget {
                   onChanged: (value) => update(() => title = value.trim()),
                 ),
                 const Text(
-                  'Choose 2 to 6 people. Everyone must verify each other and accept the invitation.',
+                  'Choose 2 to 6 people. Everyone must connect to each other and accept the invitation.',
                 ),
                 for (final p in people)
                   CheckboxListTile(
@@ -135,7 +124,7 @@ class MeshPanel extends StatelessWidget {
         ],
         const SizedBox(height: 8),
         const Text(
-          'Compare safety codes with your chat partner to start messaging. Keep the app open on each phone along the route.',
+          'Add each person once by QR. Switch between private chats in Chats without disconnecting.',
         ),
         if (mesh.paths.isNotEmpty) heading('People within reach'),
         for (final path in mesh.paths.values)
@@ -143,26 +132,26 @@ class MeshPanel extends StatelessWidget {
             builder: (context) {
               final p = path.peer;
               final ready = mesh.verified(p.id);
-              final hasCode = mesh.codes.containsKey(p.id);
-              final waiting = !hasCode && mesh.verifying(p.id);
+              final waiting = mesh.verifying(p.id);
+              final saved = state.pairings.saved(p.id) != null;
               final reach = path.hops.length == 1
                   ? 'Direct link'
                   : '${path.hops.length} hops';
               return Card(
                 child: ListTile(
                   leading: Icon(
-                    ready ? Icons.verified_user_outlined : Icons.person_outline,
+                    ready ? Icons.chat_bubble_outline : Icons.person_outline,
                     color: ready ? theme.colorScheme.primary : null,
                   ),
                   title: Text(p.name),
                   subtitle: Text(
                     '$reach · ${ready
-                        ? "Verified"
-                        : hasCode
-                        ? "Compare codes"
+                        ? "Online"
                         : waiting
-                        ? "Waiting for peer"
-                        : "Unverified"}',
+                        ? "Connecting…"
+                        : saved
+                        ? "Saved"
+                        : "Nearby"}',
                   ),
                   onTap: () => showUserSafetyActions(context, state, p),
                   trailing: TextButton(
@@ -170,15 +159,17 @@ class MeshPanel extends StatelessWidget {
                         ? () => open(state.privateChatFor(p.id)!)
                         : waiting
                         ? null
-                        : () => _verify(context, p),
+                        : saved
+                        ? () => mesh.connect(p.id)
+                        : () => _addContact(context, p),
                     child: Text(
                       ready
                           ? 'Chat'
-                          : hasCode
-                          ? 'Code'
                           : waiting
-                          ? 'Waiting'
-                          : 'Verify',
+                          ? 'Wait'
+                          : saved
+                          ? 'Connect'
+                          : 'Add',
                     ),
                   ),
                 ),
@@ -200,7 +191,7 @@ class MeshPanel extends StatelessWidget {
                   ),
                   Text(c.members.map((p) => p.name).join(', ')),
                   if (!c.members.every((p) => mesh.verified(p.id)))
-                    const Text('Verify every member to join.'),
+                    const Text('Connect to every member to join.'),
                   Wrap(
                     spacing: 8,
                     children: [

@@ -1,3 +1,4 @@
+import 'package:nearchat/services/pairings.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/services/contact_qr.dart';
 import 'package:nearchat/state/app_state.dart';
@@ -40,19 +41,22 @@ void main() {
     ]) {
       expect(() => ContactQr.parse(bad), throwsFormatException, reason: bad);
     }
-    expect(() => SafetyQr.parse(good), throwsFormatException);
     expect(
-      () => ContactQr.parse(SafetyQr.encode('ABCDEF1234567890')),
+      () => ContactQr.parse('nearchat://verify?v=1&code=ABCDEF1234567890'),
       throwsFormatException,
     );
   });
-  test('safety QR format preserves the independently compared code', () {
+  test('new QR carries a unique, bounded invitation for the same contact', () {
+    final token = ChatInvite().token;
+    final uri = ContactQr(id: id, name: 'Ali', invite: token).encode();
+    expect(ContactQr.parse(uri).invite, token);
+    expect(ChatInvite().token, isNot(token));
     expect(
-      SafetyQr.parse(SafetyQr.encode('ABCDEF1234567890')),
-      'ABCDEF1234567890',
+      () => ContactQr.parse(uri.replaceFirst('v=2', 'v=1')),
+      throwsFormatException,
     );
     expect(
-      () => SafetyQr.parse('nearchat://verify?v=1&code=short'),
+      () => ContactQr(id: id, name: 'Ali', invite: 'bad'),
       throwsFormatException,
     );
   });

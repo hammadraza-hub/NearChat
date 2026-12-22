@@ -89,7 +89,7 @@ class _TermsScreenState extends State<TermsScreen> {
                   const _TermsSection(
                     title: 'Your messages and data',
                     body:
-                        'Legacy direct and paired chats do not use end-to-end encryption. Nearby chat encrypts messages and media separately for each verified recipient. Compare safety codes with each person independently. Recipients can keep copies. Chat history stays on your device without cloud backup. Clearing app data or uninstalling can erase it.',
+                        'Legacy direct and paired chats do not use end-to-end encryption. Nearby chat encrypts messages and media separately for each connected recipient. Your QR is a private invitation. Share it only with your intended contact. This phone saves a separate key for each contact to reconnect. Recipients can keep copies. Chat history stays on your device without cloud backup. Clearing app data or uninstalling can erase it.',
                   ),
                   const _TermsSection(
                     title: 'Optional usage analytics',

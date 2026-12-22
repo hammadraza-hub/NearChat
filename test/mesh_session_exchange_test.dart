@@ -3,7 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/services/frames.dart';
-import 'package:nearchat/services/mesh_handshake.dart';
+import 'package:nearchat/services/pairings.dart';
 import 'package:nearchat/services/mesh_network.dart';
 import 'package:nearchat/services/mesh_session_exchange.dart';
 import 'package:nearchat/services/secure_mesh.dart';
@@ -21,9 +21,8 @@ void main() {
       radios['b']!.peers['bc'] = radios['c']!;
       radios['c']!.peers['bc'] = radios['b']!;
       final nodes = <String, SecureMesh>{};
-      final codes = {
-        for (final id in radios.keys) id: Completer<PendingMeshSession>(),
-      };
+      final invite = ChatInvite();
+      final codes = {for (final id in radios.keys) id: Completer<void>()};
       final messages = <Packet>[];
       final errors = <Object>[];
       for (final id in radios.keys) {
@@ -32,7 +31,8 @@ void main() {
           localId: id,
           acceptPeer: (peer) =>
               (id == 'a' && peer == 'c') || (id == 'c' && peer == 'a'),
-          onSafetyCode: (_, pending) => codes[id]!.complete(pending),
+          pairings: Pairings(id)..invitation = id == 'c' ? invite : null,
+          onSession: (_) => codes[id]!.complete(),
           onDirectPacket: (_, _) {},
           onFound: (_) {},
           onLost: (_) {},
@@ -47,11 +47,11 @@ void main() {
         await nodes[pair.$1]!.join(pair.$2);
         nodes[pair.$1]!.approveLink(pair.$2);
       }
-      await nodes['a']!.initiate('c');
-      final a = await codes['a']!.future.timeout(const Duration(seconds: 3));
-      final c = await codes['c']!.future.timeout(const Duration(seconds: 3));
-      nodes['a']!.confirm('c', a.safetyCode);
-      nodes['c']!.confirm('a', c.safetyCode);
+      await nodes['a']!.initiate('c', invite: invite.token);
+      await Future.wait([
+        codes['a']!.future,
+        codes['c']!.future,
+      ]).timeout(const Duration(seconds: 3));
       await nodes['a']!.send('c', {'t': 'msg', 'text': 'secret'});
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(messages.single['text'], 'secret');
@@ -64,76 +64,74 @@ void main() {
     },
   );
 
-  test('safety codes establish an encrypted session over two hops', () async {
-    final links = <String, Set<String>>{
-      'a': {'b'},
-      'b': {'a', 'c'},
-      'c': {'b'},
-    };
-    final networks = <String, MeshNetwork>{};
-    final sessions = <String, MeshSessionExchange>{};
-    final codes = <String, Completer<PendingMeshSession>>{
-      for (final id in links.keys) id: Completer<PendingMeshSession>(),
-    };
-    final deliveries = <String, List<Packet>>{
-      for (final id in links.keys) id: [],
-    };
-    final seen = <String>[];
-    final issues = <Object>[];
-    for (final id in links.keys) {
-      networks[id] = MeshNetwork(
-        localId: id,
-        approvedLinks: () => links[id]!,
-        sessionFor: (peer) => sessions[id]?.sessionFor(peer),
-        write: (peer, packet) async {
-          seen.add(jsonEncode(packet));
-          await networks[peer]!.receive(
-            id,
-            frames(packet).expand(FrameDecoder().add).single,
-          );
-        },
-        onKeyExchange: (origin, packet) {
-          unawaited(
-            sessions[id]!.receive(origin, packet).catchError((Object e) {
-              issues.add(e);
-            }),
-          );
-        },
-        deliver: (_, packet) => deliveries[id]!.add(packet),
-      );
-      sessions[id] = MeshSessionExchange(
-        localId: id,
-        sendKeyExchange: networks[id]!.sendKeyExchange,
-        acceptPeer: (peer) =>
-            (id == 'a' && peer == 'c') || (id == 'c' && peer == 'a'),
-        onSafetyCode: (_, pending) => codes[id]!.complete(pending),
-      );
-    }
-    await sessions['a']!.initiate('c');
-    final a = await codes['a']!.future.timeout(const Duration(seconds: 3));
-    final c = await codes['c']!.future.timeout(const Duration(seconds: 3));
-    expect(a.safetyCode, c.safetyCode);
-    expect(sessions['a']!.sessionFor('c'), isNull);
-    expect(sessions['c']!.sessionFor('a'), isNull);
-    await expectLater(
-      networks['a']!.send('c', {'text': 'secret'}),
-      throwsStateError,
-    );
-    expect(() => sessions['a']!.confirm('c', 'WRONG'), throwsStateError);
-    sessions['a']!.confirm('c', a.safetyCode);
-    sessions['c']!.confirm('a', c.safetyCode);
-    await networks['a']!.send('c', {'text': 'secret'});
-    expect(deliveries['c']!.single['text'], 'secret');
-    expect(deliveries['b'], isEmpty);
-    expect(seen.join(), isNot(contains('secret')));
-    expect(issues, isEmpty);
-    for (final exchange in sessions.values) {
-      exchange.clear();
-    }
-  });
+  test(
+    'a single invitation establishes an encrypted session over two hops',
+    () async {
+      final links = <String, Set<String>>{
+        'a': {'b'},
+        'b': {'a', 'c'},
+        'c': {'b'},
+      };
+      final networks = <String, MeshNetwork>{};
+      final sessions = <String, MeshSessionExchange>{};
+      final invite = ChatInvite();
+      final codes = <String, Completer<void>>{
+        for (final id in links.keys) id: Completer<void>(),
+      };
+      final deliveries = <String, List<Packet>>{
+        for (final id in links.keys) id: [],
+      };
+      final seen = <String>[];
+      final issues = <Object>[];
+      for (final id in links.keys) {
+        networks[id] = MeshNetwork(
+          localId: id,
+          approvedLinks: () => links[id]!,
+          sessionFor: (peer) => sessions[id]?.sessionFor(peer),
+          write: (peer, packet) async {
+            seen.add(jsonEncode(packet));
+            await networks[peer]!.receive(
+              id,
+              frames(packet).expand(FrameDecoder().add).single,
+            );
+          },
+          onKeyExchange: (origin, packet) {
+            unawaited(
+              sessions[id]!.receive(origin, packet).catchError((Object e) {
+                issues.add(e);
+              }),
+            );
+          },
+          deliver: (_, packet) => deliveries[id]!.add(packet),
+        );
+        sessions[id] = MeshSessionExchange(
+          localId: id,
+          sendKeyExchange: networks[id]!.sendKeyExchange,
+          acceptPeer: (peer) =>
+              (id == 'a' && peer == 'c') || (id == 'c' && peer == 'a'),
+          pairings: Pairings(id)..invitation = id == 'c' ? invite : null,
+          onSession: (_) => codes[id]!.complete(),
+        );
+      }
+      await sessions['a']!.initiate('c', invite: invite.token);
+      await Future.wait([
+        codes['a']!.future,
+        codes['c']!.future,
+      ]).timeout(const Duration(seconds: 3));
+      expect(seen.join(), isNot(contains(invite.token)));
+      await networks['a']!.send('c', {'text': 'secret'});
+      expect(deliveries['c']!.single['text'], 'secret');
+      expect(deliveries['b'], isEmpty);
+      expect(seen.join(), isNot(contains('secret')));
+      expect(issues, isEmpty);
+      for (final exchange in sessions.values) {
+        exchange.clear();
+      }
+    },
+  );
 
   test(
-    'rejects unapproved peers and clears sessions and pending codes',
+    'rejects unapproved peers and clears sessions and pending invites',
     () async {
       final sent = <Packet>[];
       var allowed = true;
@@ -141,14 +139,61 @@ void main() {
         localId: 'a',
         sendKeyExchange: (_, packet) async => sent.add(packet),
         acceptPeer: (_) => allowed,
-        onSafetyCode: (_, _) {},
+        pairings: Pairings('a'),
+        onSession: (_) {},
       );
-      await exchange.initiate('b');
+      await exchange.initiate('b', invite: ChatInvite().token);
       expect(sent.single['phase'], 'offer');
       exchange.clear();
-      expect(() => exchange.confirm('b', '1234'), throwsStateError);
+      expect(exchange.waiting('b'), isFalse);
+      expect(exchange.sessionFor('b'), isNull);
       allowed = false;
-      await expectLater(exchange.initiate('b'), throwsStateError);
+      await expectLater(
+        exchange.initiate('b', invite: ChatInvite().token),
+        throwsStateError,
+      );
+    },
+  );
+
+  test(
+    'a private invite is scoped, single use and authenticates both key offers',
+    () async {
+      final invite = ChatInvite(onlyPeer: 'a');
+      final book = Pairings('b')..invitation = invite;
+      final sent = <Packet>[];
+      MeshSessionExchange node(String id, Pairings pairings) =>
+          MeshSessionExchange(
+            localId: id,
+            pairings: pairings,
+            acceptPeer: (_) => true,
+            onSession: (_) {},
+            sendKeyExchange: (_, packet) async => sent.add(packet),
+          );
+      final a = node('a', Pairings('a')), b = node('b', book);
+      addTearDown(a.clear);
+      addTearDown(b.clear);
+      await expectLater(a.initiate('b'), throwsStateError);
+      await a.initiate('b', invite: invite.token);
+      final offer = sent.single;
+      await b.receive('wrong', offer);
+      await b.receive('a', {...offer, 'key': base64Encode(List.filled(32, 1))});
+      expect(sent, hasLength(1));
+      expect(book.invitation, invite);
+      expect(b.sessionFor('a'), isNull);
+      await b.receive('a', offer);
+      expect(book.invitation, isNull);
+      final answer = sent.last;
+      await a.receive('b', {
+        ...answer,
+        'key': base64Encode(List.filled(32, 2)),
+      });
+      expect(a.sessionFor('b'), isNull);
+      await a.receive('b', answer);
+      expect(a.sessionFor('b'), isNotNull);
+      b.forget('a');
+      await b.receive('a', offer);
+      expect(sent, hasLength(2));
+      expect(b.sessionFor('a'), isNull);
     },
   );
 
@@ -171,6 +216,7 @@ void main() {
         'phase': 'offer',
         'exchange': '22222222222222222222222222222222',
         'key': base64Encode(List<int>.filled(32, 1)),
+        'auth': base64Encode(List.filled(32, 2)),
         'text': 'plaintext',
       },
     });

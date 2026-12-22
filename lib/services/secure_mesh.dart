@@ -4,20 +4,17 @@ import '../domain/chat.dart';
 import 'bluetooth_mesh_router.dart';
 import 'chat_transport.dart';
 import 'frames.dart';
-import 'mesh_cipher.dart';
-import 'mesh_handshake.dart';
+import 'pairings.dart';
 import 'mesh_session_exchange.dart';
 
-/// Experimental connection between the radio, key exchange and mesh router.
-/// Callers must obtain direct-link approval and compare safety codes with the
-/// intended person before using the resulting sessions.
+/// Connects authenticated endpoint sessions to the Bluetooth router.
 class SecureMesh {
   SecureMesh({
     required Radio radio,
     required String localId,
     required bool Function(String peer) acceptPeer,
-    required void Function(String peer, PendingMeshSession pending)
-    onSafetyCode,
+    required Pairings pairings,
+    required void Function(String peer) onSession,
     required void Function(String link, Packet packet) onDirectPacket,
     required void Function(Peer peer) onFound,
     required void Function(String link) onLost,
@@ -25,13 +22,16 @@ class SecureMesh {
     required void Function(Object error) onError,
     (String, String)? Function(String peer)? routeFor,
     void Function(String peer)? onExpired,
+    bool Function(String peer)? resuming,
   }) {
     exchange = MeshSessionExchange(
       localId: localId,
       sendKeyExchange: (peer, packet) => router.sendKeyExchange(peer, packet),
       acceptPeer: acceptPeer,
-      onSafetyCode: onSafetyCode,
+      pairings: pairings,
+      onSession: onSession,
       onExpired: onExpired,
+      resuming: resuming,
     );
     router = BluetoothMeshRouter(
       radio: radio,
@@ -62,8 +62,8 @@ class SecureMesh {
   Future<void> start() => router.start();
   Future<void> join(String link) => router.join(link);
   void approveLink(String link) => router.approveLink(link);
-  Future<void> initiate(String peer) => exchange.initiate(peer);
-  MeshCipher confirm(String peer, String code) => exchange.confirm(peer, code);
+  Future<void> initiate(String peer, {String? invite}) =>
+      exchange.initiate(peer, invite: invite);
   Future<void> send(String destination, Packet packet) =>
       router.send(destination, packet);
 

@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/app.dart';
 import 'package:nearchat/state/app_state.dart';
@@ -6,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'bluetooth_mesh_router_test.dart' show FakeRadio;
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   for (final size in [
     const Size(320, 640),
     const Size(390, 844),

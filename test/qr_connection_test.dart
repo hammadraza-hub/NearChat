@@ -1,3 +1,5 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:nearchat/services/pairings.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nearchat/domain/chat.dart';
 import 'package:nearchat/services/chat_transport.dart';
@@ -43,9 +45,10 @@ Future<AppState> phone(String name, FakeRadio radio) async {
 }
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
-    'a saved contact QR with a stale hint connects through a relay',
+    'a private contact QR with a stale hint connects through a relay',
     () async {
       final ra = FakeRadio(), rb = FakeRadio(), rc = FakeRadio();
       ra.peers['ab'] = rb;
@@ -57,7 +60,12 @@ void main() {
           c = await phone('Carol', rc);
       final connection = QrConnection(
         a,
-        ContactQr(id: c.identity, name: c.name, hint: 'ffffffffffffffff'),
+        ContactQr(
+          id: c.identity,
+          name: c.name,
+          invite: (c.pairings.invitation = ChatInvite()).token,
+          hint: 'ffffffffffffffff',
+        ),
       );
       addTearDown(() async {
         connection.dispose();
@@ -70,15 +78,6 @@ void main() {
       await b.mesh!.join('bc');
       await until(() => a.mesh!.paths.containsKey(c.identity));
       await connection.start();
-      await until(
-        () =>
-            connection.stage == QrConnectionStage.verify &&
-            c.mesh!.codes.containsKey(a.identity),
-      );
-      final first = a.mesh!.codes[c.identity]!,
-          second = c.mesh!.codes[a.identity]!;
-      a.mesh!.confirm(c.identity, first, second.safetyCode);
-      c.mesh!.confirm(a.identity, second, first.safetyCode);
       await until(() => connection.stage == QrConnectionStage.connected);
       expect(a.mesh!.paths[c.identity]!.hops.length, 2);
       a.send(connection.chat!, 'QR over relay');
@@ -91,7 +90,7 @@ void main() {
     },
   );
   test(
-    'scanned hint prioritizes the intended phone but still waits for both confirmations; reconnect drains text',
+    'scanned hint prioritizes the intended phone with one scan and no code prompt; reconnect drains text',
     () async {
       final ra = HintRadio(), rb = FakeRadio(), rc = FakeRadio();
       final a = await phone('Alice', ra),
@@ -103,7 +102,12 @@ void main() {
       ra.hints['target'] = '1234567890abcdef';
       final connection = QrConnection(
         a,
-        ContactQr(id: b.identity, name: b.name, hint: '1234567890abcdef'),
+        ContactQr(
+          id: b.identity,
+          name: b.name,
+          invite: (b.pairings.invitation = ChatInvite()).token,
+          hint: '1234567890abcdef',
+        ),
       );
       addTearDown(() async {
         connection.dispose();
@@ -115,16 +119,10 @@ void main() {
       await connection.start();
       ra.advertise(const Peer('other', 'Nearby'));
       ra.advertise(const Peer('target', 'Nearby'));
-      await until(() => connection.stage == QrConnectionStage.verify);
-      expect(ra.joins.first, 'target');
-      expect(a.mesh!.verified(b.identity), isFalse);
-      expect(a.privateChatFor(c.identity), isNull);
-      final first = a.mesh!.codes[b.identity]!,
-          second = b.mesh!.codes[a.identity]!;
-      a.mesh!.confirm(b.identity, first, second.safetyCode);
-      expect(connection.stage, isNot(QrConnectionStage.connected));
-      b.mesh!.confirm(a.identity, second, first.safetyCode);
       await until(() => connection.stage == QrConnectionStage.connected);
+      expect(ra.joins.first, 'target');
+      expect(a.mesh!.verified(b.identity), isTrue);
+      expect(a.privateChatFor(c.identity), isNull);
       final chat = connection.chat!;
       a.send(chat, 'QR selected the right user');
       await until(() => chat.messages.single.status == MessageStatus.delivered);
@@ -158,9 +156,17 @@ void main() {
       await blocked.start();
       expect(blocked.error, contains('Unblock'));
       blocked.dispose();
+      final legacy = QrConnection(a, ContactQr(id: 'c' * 32, name: 'Carol'));
+      await legacy.start();
+      expect(legacy.error, contains('fresh QR'));
+      legacy.dispose();
       final missing = QrConnection(
         a,
-        ContactQr(id: 'cccccccccccccccccccccccccccccccc', name: 'Carol'),
+        ContactQr(
+          id: 'cccccccccccccccccccccccccccccccc',
+          name: 'Carol',
+          invite: ChatInvite().token,
+        ),
         timeout: const Duration(milliseconds: 20),
       );
       await missing.start();
