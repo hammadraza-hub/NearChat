@@ -64,6 +64,12 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
                 }
                 "stop" -> { stop(); result.success(null) }
                 "stopScan" -> { stopScan(); result.success(null) }
+                "discoveryHint" -> {
+                    val hint = call.arguments as? String
+                    require(hint == null || Regex("^[0-9a-f]{16}$").matches(hint))
+                    RangeSupport.discoveryHint = hint?.chunked(2)?.map { it.toInt(16).toByte() }?.toByteArray()
+                    result.success(null)
+                }
                 "keepAlive" -> {
                     if (!RelayService.running) {
                         val intent = Intent(activity, RelayService::class.java)
@@ -168,6 +174,10 @@ class Nearby(private val activity: Activity, messenger: BinaryMessenger) {
                 if (!reported.containsKey(address) || now - reported.getValue(address) >= 5000) {
                     if (reported.size >= 128 && !reported.containsKey(address)) reported.remove(reported.keys.first())
                     reported[address] = now
+                    val hint = record.getServiceData(service)
+                    if (hint?.size == 8) channel.invokeMethod("hint", mapOf(
+                        "address" to address,
+                        "hint" to hint.joinToString("") { "%02x".format(it.toInt() and 255) }))
                     // Dart deduplicates successful registration. Repeated sightings
                     // let a transient getPeripheral failure recover without a rescan.
                     channel.invokeMethod("found", address)

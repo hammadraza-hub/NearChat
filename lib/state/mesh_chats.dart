@@ -12,6 +12,7 @@ extension MeshChats on AppState {
     if (!await preferences.setBool('bluetooth.relayAllowed', true)) {
       throw StateError('Could not save relay permission. Try again.');
     }
+    analytics.event(UsageEvent.relayEnabled);
     _refresh();
   }
 
@@ -21,6 +22,7 @@ extension MeshChats on AppState {
       return;
     }
     await stop();
+    analytics.event(UsageEvent.relayDisabled);
     _refresh();
   }
 
@@ -86,7 +88,7 @@ extension MeshChats on AppState {
 
     Future<void> radioStopped(String message) async {
       if (!live()) return;
-      await stop(message);
+      await stop(message, false, true);
       _retryRelayLater();
     }
 
@@ -175,9 +177,13 @@ extension MeshChats on AppState {
     var retry = false;
     try {
       await session.start();
-      if (live()) active = true;
+      if (live()) {
+        active = true;
+        analytics.event(UsageEvent.meshStarted);
+      }
     } catch (e) {
       if (live()) {
+        analytics.event(UsageEvent.meshStartFailed);
         _detachMesh();
         nearby.clear();
         if (e is PlatformException && e.code == 'permission' ||
@@ -226,6 +232,7 @@ extension MeshChats on AppState {
   }
 
   void _peerGone(String id) {
+    analytics.event(UsageEvent.peerDisconnected);
     _meshMedia.disconnect(id);
     for (final group in _joined.values) {
       group.remove(id);
@@ -244,6 +251,11 @@ extension MeshChats on AppState {
   }
 
   void _verifiedPeer(Peer p) {
+    analytics.event(
+      (_mesh?.paths[p.id]?.hops.length ?? 0) > 1
+          ? UsageEvent.relayPeerConnected
+          : UsageEvent.peerConnected,
+    );
     privateChatFor(p.id) ?? _chat('mesh-dm-${p.id}', p.name, [p], mesh: true);
     for (final c in _conversations.where(
       (c) => usesRelay(c) && c.members.any((m) => m.id == p.id),

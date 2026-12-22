@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Public client identifiers, matching lib/firebase_options.dart. -->
+    <string name="google_app_id" translatable="false">1:661651525865:android:1daa4980a1033349842078</string>
+    <string name="google_api_key" translatable="false">AIzaSyDke4UDcDFsjFJJepiGEbjT4m9ulZo2izk</string>
+    <string name="gcm_defaultSenderId" translatable="false">661651525865</string>
+    <string name="project_id" translatable="false">bluetooth-chat-6942d</string>
+</resources>

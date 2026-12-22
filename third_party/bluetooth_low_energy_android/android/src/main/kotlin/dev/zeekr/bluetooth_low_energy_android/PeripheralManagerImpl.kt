@@ -228,7 +228,17 @@ class PeripheralManagerImpl(context: Context, binaryMessenger: BinaryMessenger) 
                 .setConnectable(original.isConnectable).setTimeout(original.timeout).build()
             val advertiseData = advertiseDataArgs.toAdvertiseData()
             rangeData = advertiseData
-            val scanResponse = scanResponseArgs.toAdvertiseData()
+            val hint = RangeSupport.discoveryHint
+            val service = advertiseData.serviceUuids?.singleOrNull()
+            val scanResponse = if (hint != null && service != null) {
+                // 128-bit service data with an eight-byte hint fits the legacy
+                // 31-byte scan response. Keep the main advertisement unchanged.
+                android.bluetooth.le.AdvertiseData.Builder().addServiceData(service, hint).build()
+            } else scanResponseArgs.toAdvertiseData()
+            if (hint != null && service != null) {
+                rangeData = android.bluetooth.le.AdvertiseData.Builder()
+                    .addServiceUuid(service).addServiceData(service, hint).build()
+            }
             advertiser.startAdvertising(settings, advertiseData, scanResponse, mAdvertiseCallback)
             mStartAdvertisingCallback = callback
         } catch (e: Throwable) {

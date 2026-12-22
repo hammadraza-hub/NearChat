@@ -63,7 +63,7 @@ void main() {
     await emit('found', address);
     expect(found, [address]);
     await tester.pump(const Duration(seconds: 26));
-    expect(calls.last.method, 'stop');
+    expect(calls.last.method, 'stopScan');
     await emit('found', 'late');
     expect(found, [address]);
     await scan.close();
@@ -123,7 +123,12 @@ void main() {
     () async {
       final app = await create();
       await app.start(hosting: true, usePaired: true);
-      expect(calls.map((c) => c.method), ['prepare', 'listen']);
+      expect(calls.map((c) => c.method), [
+        'prepare',
+        'keepAlive',
+        'discoveryHint',
+        'listen',
+      ]);
       expect(calls.first.arguments, 'paired');
       final request = {
         't': 'ask',
@@ -152,7 +157,15 @@ void main() {
       final app = await create();
       await tester.pumpWidget(NearChatApp(state: app));
       Future<void> tap(String label) async {
-        await tester.ensureVisible(find.text(label));
+        if (find.text(label).evaluate().isEmpty) {
+          await tester.scrollUntilVisible(
+            find.text(label),
+            150,
+            scrollable: find.byType(Scrollable).last,
+          );
+        } else {
+          await tester.ensureVisible(find.text(label));
+        }
         await tester.pumpAndSettle();
         await tester.tap(find.text(label));
         await tester.pumpAndSettle();

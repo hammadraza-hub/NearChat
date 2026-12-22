@@ -41,6 +41,9 @@ class AndroidNearby {
     }
   }
 
+  Future<void> setDiscoveryHint(String? hint) =>
+      channel.invokeMethod<void>('discoveryHint', hint);
+
   Future<void> prepare(String mode, {bool requestPermission = true}) async {
     await channel.invokeMethod<void>(
       requestPermission ? 'prepare' : 'check',
@@ -55,12 +58,19 @@ class AndroidNearby {
     bool filtered = false,
     bool mesh = false,
     void Function(String address, int rssi)? signal,
+    void Function(String address, String hint)? hint,
   }) async {
     _scanning = true;
     channel.setMethodCallHandler((call) async {
       if (!_scanning || _closed) return;
       if (call.method == 'failure') {
         fail(call.arguments as String);
+      } else if (call.method == 'hint') {
+        final data = call.arguments as Map;
+        final value = data['hint'];
+        if (value is String && RegExp(r'^[0-9a-f]{16}$').hasMatch(value)) {
+          hint?.call(data['address'] as String, value);
+        }
       } else if (call.method == 'signal') {
         final data = call.arguments as Map;
         signal?.call(data['address'] as String, data['rssi'] as int);

@@ -97,6 +97,21 @@ class LiveMesh {
   final _failures = <String, int>{};
   final _routeChanged = <String, DateTime>{};
   Timer? _confirmationRetry;
+  String? _preferredPeer, _preferredHint;
+  void preferPeer(String id, {String? hint}) {
+    if (blocked(id) || id == me.id) return;
+    _preferredPeer = id;
+    _preferredHint = hint;
+    _dialTimer?.cancel();
+    _dialTimer = null;
+    _scheduleDial();
+  }
+
+  void clearPreferredPeer(String id) {
+    if (_preferredPeer == id) {
+      _preferredPeer = _preferredHint = null;
+    }
+  }
 
   void _discovered(Peer peer) {
     found(peer);
@@ -142,7 +157,21 @@ class LiveMesh {
       () {
         _dialTimer = null;
         if (!_running || outgoing != null) return;
-        for (final id in _candidates.toList()) {
+        final candidates = _candidates.toList();
+        if (_preferredHint != null && radio is PeerHintSource) {
+          // A public advertisement is only a scheduling hint, never approval.
+          final preferred = candidates
+              .where(
+                (id) => (radio as PeerHintSource).hintFor(id) == _preferredHint,
+              )
+              .toSet();
+          candidates.sort(
+            (a, b) =>
+                (preferred.contains(b) ? 1 : 0) -
+                (preferred.contains(a) ? 1 : 0),
+          );
+        }
+        for (final id in candidates) {
           if ((_retryAt[id]?.isAfter(DateTime.now()) ?? false) ||
               _neighbours.containsKey(id) ||
               (id.startsWith('out:') &&

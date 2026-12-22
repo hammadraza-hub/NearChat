@@ -6,6 +6,8 @@ import '../services/media_vault.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import '../services/android_nearby.dart';
+import '../services/app_engagement.dart';
+import '../services/usage_analytics.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../domain/chat.dart';
 import '../services/chat_transport.dart';
@@ -22,19 +24,39 @@ part 'receipts.dart';
 part 'reconnect.dart';
 part 'mesh_chats.dart';
 
+// Older profiles could exceed the Bluetooth and QR limits with joined emoji.
+// Keep the saved preference intact and never split a grapheme on restoration.
+String _usableProfileName(String value) {
+  final clean = value.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ').trim();
+  final result = StringBuffer();
+  for (final character in clean.characters.take(40)) {
+    if (result.length + character.length > 100) break;
+    result.write(character);
+  }
+  return result.toString().trimRight();
+}
+
 class AppState extends ChangeNotifier {
   AppState(
     this.preferences, {
     this.history,
     Radio? transport,
     MediaVault? mediaVault,
-  }) : vault = mediaVault ?? openVault(preferences),
+    AppEngagement? engagement,
+    UsageAnalytics? analytics,
+  }) : _engagement = engagement,
+       analytics = analytics ?? UsageAnalytics(preferences),
+       vault = mediaVault ?? openVault(preferences),
        radio = transport ?? BluetoothRadio(),
-       name = preferences.getString('profile.name') ?? '',
+       name = _usableProfileName(preferences.getString('profile.name') ?? ''),
        avatar = preferences.getInt('avatar') ?? 0,
        darkMode = preferences.getBool('theme.dark') ?? false,
        identity = preferences.getString('identity') ?? freshId();
   final SharedPreferences preferences;
+  final AppEngagement? _engagement;
+  late final AppEngagement engagement =
+      _engagement ?? AppEngagement(preferences, analytics: analytics);
+  final UsageAnalytics analytics;
   final History? history;
   Timer? _relayRetry;
   LiveMesh? _mesh;
@@ -215,7 +237,11 @@ class AppState extends ChangeNotifier {
 
   String get snapshot => jsonEncode(_conversations);
   Future<void> load() async {
-    await preferences.setString('identity', identity);
+    if (!await preferences.setString('identity', identity)) {
+      throw StateError(
+        'Could not save this phone identity. Check device storage and retry.',
+      );
+    }
     final json = await history?.read();
     if (json != null) {
       _conversations.addAll(_parse(json));
@@ -264,6 +290,11 @@ class AppState extends ChangeNotifier {
     final clean = value.trim();
     if (clean.isEmpty || clean.characters.length > 40) {
       throw ArgumentError('Enter a name of up to 40 characters.');
+    }
+    if (_usableProfileName(clean) != clean) {
+      throw ArgumentError(
+        'Use a shorter name with fewer combined symbols or emoji.',
+      );
     }
     if (!await preferences.setString('profile.name', clean)) {
       throw StateError('Could not save name.');
@@ -448,9 +479,11 @@ class AppState extends ChangeNotifier {
         return;
       }
       active = true;
+      analytics.event(UsageEvent.bluetoothStarted);
       _tryAutoJoin();
     } catch (e) {
       await radio.stop();
+      analytics.event(UsageEvent.bluetoothStartFailed);
       nearby.clear();
       error = switch (e) {
         StateError() => e.message,
@@ -683,8 +716,12 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> stop([String? reason, bool retry = false]) async {
-    if (!retry && reason == null && radio is BluetoothRadio) {
+  Future<void> stop([
+    String? reason,
+    bool retry = false,
+    bool keepBackgroundForRelayRetry = false,
+  ]) async {
+    if (!retry && !keepBackgroundForRelayRetry && radio is BluetoothRadio) {
       await (radio as BluetoothRadio).stopBackgroundService();
     }
     _relayRetry?.cancel();
@@ -1032,6 +1069,8 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    engagement.dispose();
+    analytics.dispose();
     if (radio is BluetoothRadio) {
       unawaited((radio as BluetoothRadio).stopBackgroundService());
     }

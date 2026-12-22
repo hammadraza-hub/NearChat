@@ -10,6 +10,10 @@ import 'splash.dart';
 import 'terms_screen.dart';
 import 'safety_screens.dart';
 import 'range_status_screen.dart';
+import 'qr_connect_screen.dart';
+import 'app_store_widgets.dart';
+import 'analytics_settings.dart';
+import '../services/usage_analytics.dart';
 import '../services/chat_transport.dart';
 import '../state/app_state.dart';
 
@@ -276,6 +280,16 @@ class _HomeScreenState extends State<HomeScreen> {
   int page = 0;
   String search = '';
 
+  void changePage(int value) {
+    if (page == value) return;
+    setState(() => page = value);
+    s.analytics.event(switch (value) {
+      1 => UsageEvent.nearbyViewed,
+      2 => UsageEvent.settingsViewed,
+      _ => UsageEvent.homeViewed,
+    });
+  }
+
   @override
   void initState() {
     super.initState();
@@ -285,6 +299,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void open(Conversation c) {
+    s.analytics.event(UsageEvent.chatOpened);
     Navigator.push(
       context,
       MaterialPageRoute<void>(
@@ -304,7 +319,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (chat != null) {
       open(chat);
     } else if (s.active || s.busy) {
-      setState(() => page = 1);
+      changePage(1);
     }
   }
 
@@ -326,7 +341,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (page == 0)
             IconButton(
               tooltip: 'My profile',
-              onPressed: () => setState(() => page = 2),
+              onPressed: () => changePage(2),
               icon: CircleAvatar(
                 radius: 16,
                 backgroundColor: const Color(0xFFE2F5FF),
@@ -340,6 +355,7 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Column(
           children: [
             if (s.demo) const DemoNotice(),
+            if (!s.demo) AppStoreNotices(engagement: s.engagement),
             if (s.connectionNotice != null)
               ListTile(
                 leading: const Icon(Icons.bluetooth_connected),
@@ -407,7 +423,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               ? const Text('Review requests and safety codes')
                               : null,
                           trailing: const Icon(Icons.chevron_right),
-                          onTap: () => setState(() => page = 1),
+                          onTap: () => changePage(1),
                         ),
                       ),
                     if (s.conversations.isNotEmpty)
@@ -498,14 +514,14 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       floatingActionButton: page == 0
           ? FloatingActionButton.extended(
-              onPressed: () => setState(() => page = 1),
+              onPressed: () => changePage(1),
               icon: const Icon(Icons.add_comment_outlined),
               label: const Text('New chat'),
             )
           : null,
       bottomNavigationBar: NavigationBar(
         selectedIndex: page,
-        onDestinationSelected: (i) => setState(() => page = i),
+        onDestinationSelected: changePage,
         destinations: [
           const NavigationDestination(
             icon: Icon(Icons.chat_bubble_outline),
@@ -590,6 +606,7 @@ class NearbyScreen extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
+        if (!s.demo) QrActions(state: s, open: open),
         const SizedBox(height: 12),
         if (s.showingDiscovery)
           DiscoveryRadar(count: s.nearby.length, scanning: s.scanning)
@@ -1393,6 +1410,18 @@ class SettingsScreen extends StatelessWidget {
             child: const Text('Withdraw'),
           ),
         ),
+      if (!state.demo)
+        QrActions(
+          state: state,
+          open: (chat) {
+            Navigator.push(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => ChatScreen(state: state, chat: chat),
+              ),
+            );
+          },
+        ),
       if (!state.demo && BluetoothRadio.isAndroid)
         ListTile(
           leading: const Icon(Icons.network_check),
@@ -1414,10 +1443,10 @@ class SettingsScreen extends StatelessWidget {
         onChanged: state.setDarkMode,
       ),
       SwitchListTile(
-        title: const Text('Auto-connect'),
+        title: const Text('Reconnect saved direct chat'),
         subtitle: Text(
           state.reconnectTarget == null
-              ? 'Connect and approve a private chat once to set up.'
+              ? 'For direct or paired chats. Relay chats reconnect while relay permission is allowed.'
               : 'Reconnect to ${state.reconnectTarget!.peer.name} when nearby.',
         ),
         value: state.autoReconnectEnabled,
@@ -1465,6 +1494,8 @@ class SettingsScreen extends StatelessWidget {
         },
       ),
       const Divider(),
+      if (!state.demo) AppStoreSettings(engagement: state.engagement),
+      if (!state.demo) AnalyticsSettings(analytics: state.analytics),
       ListTile(
         leading: const Icon(Icons.block),
         title: const Text('Blocked users'),

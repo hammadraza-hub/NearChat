@@ -92,6 +92,11 @@ class _TermsScreenState extends State<TermsScreen> {
                         'Legacy direct and paired chats do not use end-to-end encryption. Nearby chat encrypts messages and media separately for each verified recipient. Compare safety codes with each person independently. Recipients can keep copies. Chat history stays on your device without cloud backup. Clearing app data or uninstalling can erase it.',
                   ),
                   const _TermsSection(
+                    title: 'Optional usage analytics',
+                    body:
+                        'If you enable Usage analytics, Google Firebase collects app usage, device information and an analytics installation identifier. NearChat does not include your messages, profile name, contacts or QR contents in its analytics events. Analytics is off by default and can be changed in Settings.',
+                  ),
+                  const _TermsSection(
                     title: 'Your responsibility',
                     body:
                         'Follow applicable laws and respect other people’s privacy. Bluetooth connections and message delivery can be interrupted, so do not rely on Bluetooth Chat for emergency communications.',

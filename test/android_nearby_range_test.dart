@@ -76,6 +76,25 @@ void main() {
     await adapter.close();
   });
 
+  test('discovery hints are optional and invalid hints are ignored', () async {
+    final adapter = AndroidNearby();
+    final hints = <String>[];
+    await adapter.scan(
+      'test-service',
+      (_) async {},
+      (_) {},
+      mesh: true,
+      hint: (_, value) => hints.add(value),
+    );
+    await event('hint', {
+      'address': 'AA:BB:CC:DD:EE:FF',
+      'hint': '1234567890abcdef',
+    });
+    await event('hint', {'address': 'AA:BB:CC:DD:EE:FF', 'hint': 'not-a-hint'});
+    expect(hints, ['1234567890abcdef']);
+    await adapter.close();
+  });
+
   test('background service refusal does not prevent foreground chat', () async {
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'keepAlive') {

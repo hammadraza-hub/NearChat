@@ -10,6 +10,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** NearChat extension. No message content is retained in diagnostics. */
 object RangeSupport {
+    // Rotates each BLE session. Public lookup hint only, not an identity proof.
+    @Volatile var discoveryHint: ByteArray? = null
     private val links = ConcurrentHashMap<String, String>()
     @Volatile var advertising = "Legacy 1M"
     fun phy(address: String, tx: Int, rx: Int, status: Int) {

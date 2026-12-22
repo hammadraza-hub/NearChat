@@ -2,6 +2,18 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>FIREBASE_ANALYTICS_COLLECTION_ENABLED</key>
+    <false/>
+    <key>GOOGLE_ANALYTICS_IDFA_COLLECTION_ENABLED</key>
+    <false/>
+    <key>FirebaseAutomaticScreenReportingEnabled</key>
+    <false/>
+    <key>GOOGLE_ANALYTICS_DEFAULT_ALLOW_AD_STORAGE</key>
+    <false/>
+    <key>GOOGLE_ANALYTICS_DEFAULT_ALLOW_AD_USER_DATA</key>
+    <false/>
+    <key>GOOGLE_ANALYTICS_DEFAULT_ALLOW_AD_PERSONALIZATION_SIGNALS</key>
+    <false/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
@@ -9,7 +21,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>Bluetooth Chat</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Take a photo to share in a nearby chat.</string>
+	<string>Scan a NearChat QR code to connect, or take a photo to share in a nearby chat.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose a photo to send over Bluetooth.</string>
 	<key>NSMicrophoneUsageDescription</key>

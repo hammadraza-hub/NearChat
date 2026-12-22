@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../state/app_state.dart';
+import 'analytics_settings.dart';
 
 class RelayPermissionScreen extends StatefulWidget {
   const RelayPermissionScreen({super.key, required this.state});
@@ -82,6 +83,7 @@ class _RelayPermissionScreenState extends State<RelayPermissionScreen> {
                   ),
             child: const Text('Not now'),
           ),
+          AnalyticsSettings(analytics: widget.state.analytics),
         ],
       ),
     ),

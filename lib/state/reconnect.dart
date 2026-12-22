@@ -70,6 +70,7 @@ extension AutomaticReconnect on AppState {
         return;
       }
       _autoAttempt = true;
+      analytics.event(UsageEvent.reconnectAttempt);
       await start(hosting: target.host, usePaired: target.paired);
       if (!_disposed && _autoAttempt && active && !host && current == null) {
         _reconnectTimer = Timer(const Duration(seconds: 30), () {
@@ -265,6 +266,7 @@ extension AutomaticReconnect on AppState {
   }
 
   void _onReconnected(Peer peer) {
+    analytics.event(UsageEvent.reconnectConnected);
     _recentReconnectLinks.clear();
     final target = reconnectTarget;
     final link = joining;

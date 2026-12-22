@@ -28,7 +28,7 @@ void main() {
         home: Scaffold(body: SettingsScreen(state: state)),
       ),
     );
-    await tester.ensureVisible(find.text('Privacy Policy'));
+    await tester.scrollUntilVisible(find.text('Privacy Policy'), 200);
     await tester.tap(find.text('Privacy Policy'));
     await tester.pump();
     expect(calls.single.method, 'launch');

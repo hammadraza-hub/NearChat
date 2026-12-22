@@ -6,6 +6,7 @@ import '../state/app_state.dart';
 import 'discovery_radar.dart';
 import 'safety_code_dialog.dart';
 import 'safety_screens.dart';
+import 'qr_connect_screen.dart';
 
 class MeshPanel extends StatelessWidget {
   const MeshPanel({super.key, required this.state, required this.open});
@@ -122,6 +123,7 @@ class MeshPanel extends StatelessWidget {
           ],
         ),
         if (state.busy) const LinearProgressIndicator(),
+        QrActions(state: state, open: open),
         if (mesh.paths.isEmpty && mesh.requests.isEmpty) ...[
           DiscoveryRadar(
             count: state.nearby.length,

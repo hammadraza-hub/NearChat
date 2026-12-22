@@ -32,7 +32,11 @@ abstract interface class LinkSignalSource {
   int? signalFor(String link);
 }
 
-class BluetoothRadio implements Radio, LinkSignalSource {
+abstract interface class PeerHintSource {
+  String? hintFor(String link);
+}
+
+class BluetoothRadio implements Radio, LinkSignalSource, PeerHintSource {
   BluetoothRadio({
     PeripheralManager Function()? createPeripheralManager,
     CentralManager Function()? createCentralManager,
@@ -54,6 +58,11 @@ class BluetoothRadio implements Radio, LinkSignalSource {
   /// Enables simultaneous advertising and an outgoing GATT connection.
   /// The caller must separately approve peers and route packets.
   bool meshMode = false;
+  String? discoveryHint;
+  final _hints = <String, String>{};
+  @override
+  String? hintFor(String link) =>
+      _hints[link.replaceFirst(RegExp(r'^(in:|out:)'), '').toLowerCase()];
   bool _backgroundRequested = false;
   Future<void> stopBackgroundService() async {
     if (!_backgroundRequested) return;
@@ -207,6 +216,8 @@ class BluetoothRadio implements Radio, LinkSignalSource {
       );
       await android.keepAlive();
       _backgroundRequested = true;
+      discoveryHint = meshMode ? freshId().substring(0, 16) : null;
+      await android.setDiscoveryHint(discoveryHint);
       if (paired) {
         await android.paired(host, onPacket, found, lost, fail);
         return;
@@ -358,6 +369,13 @@ class BluetoothRadio implements Radio, LinkSignalSource {
           fail,
           filtered: backgroundScan || meshMode,
           mesh: meshMode,
+          hint: (address, hint) {
+            final key = UUID.fromAddress(address).toString().toLowerCase();
+            if (_hints.length >= 128 && !_hints.containsKey(key)) {
+              _hints.remove(_hints.keys.first);
+            }
+            _hints[key] = hint;
+          },
           signal: (address, rssi) {
             final key = UUID.fromAddress(address).toString().toLowerCase();
             final old = _signals[key];
@@ -549,6 +567,8 @@ class BluetoothRadio implements Radio, LinkSignalSource {
     }
     _devices.clear();
     _signals.clear();
+    _hints.clear();
+    discoveryHint = null;
     _frames.clear();
     _payloads.clear();
     _guests.clear();

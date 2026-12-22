@@ -18,6 +18,12 @@ Photos, recordings and audio files stay in the local attachments directory and a
 
 ## Verification
 
+Build 23 adds optional Firebase Analytics, off by default, separately from this
+Firestore path record. Enabled analytics sends usage events and SDK device/app
+metadata; it never sends message content or NearChat contact identities.
+See [analytics.md](analytics.md) for consent, events and DebugView testing.
+The live Analytics property/link status has not been verified.
+
 The app uses lib/firebase_options.dart for its two mobile clients. No admin credentials are required. The deployed rules are mirrored in firebase/firestore.rules. They permit only the owning anonymous identity to access its document. They reject any field other than path and require the exact filename.
 
 For local testing start the Firebase emulators, then run the check in a second terminal.
